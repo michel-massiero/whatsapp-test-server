@@ -1,0 +1,23 @@
+# Render Blueprint — WhatsApp test webhook server (Nobre Corretora de Seguros)
+# Deploy: push this folder to a GitHub repo, then in Render:
+#   New + > Blueprint > connect the repo. Free plan, no build step needed.
+services:
+  - type: web
+    name: whatsapp-test-server
+    env: python
+    plan: free
+    startCommand: python3 server.py
+    envVars:
+      - key: WHATSAPP_VERIFY_TOKEN
+        sync: false
+      - key: WHATSAPP_ACCESS_TOKEN
+        sync: false
+      - key: WHATSAPP_PHONE_NUMBER_ID
+        value: "1469863952882701"
+      - key: WHATSAPP_APP_SECRET
+        sync: false
+      - key: DRY_RUN
+        value: "false"
+      - key: HOST
+        value: "0.0.0.0"
+    # NOTE: Render sets PORT automatically; server.py reads it (default 3000).
