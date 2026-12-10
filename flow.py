@@ -284,7 +284,7 @@ class Engine:
               return [buttons_msg(TEXTO_3N, [
                             ("vamos_la_nautico", "Vamos lá"),
                             ("voltar_menu", "Voltar ao menu"),
-              ]], session
+              ])], session
       
     def _ask_nautico_next(self, session):
         d = session["data"]
