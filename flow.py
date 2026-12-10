@@ -1,0 +1,853 @@
+# -*- coding: utf-8 -*-
+"""Flow engine for the Nobre Corretora WhatsApp bot (v3 flow, Brazil).
+
+Pure logic: given a session dict and an inbound message (text and/or an
+interactive reply id), returns a list of outbound Meta payloads (without
+the `to` field — the server adds it) and the updated session.
+
+Rules implemented from the v3 document:
+- First message: clear intent skips the menu; greeting-only shows Texto 0
+  + main list; ambiguity shows Texto 0.2 + main list.
+- Quote in first message takes priority over "Pessoal".
+- "Pessoal" (list or typed) -> Texto 5.7 only, paused permanently
+  (no 7-day reactivation).
+- "quero falar com o Michel" anywhere -> Texto 5.4, paused, 7-day
+  reactivation or when Michel ends the attendance.
+- LGPD Texto 0.1 before the FIRST question that asks for personal data
+  (nome completo, CPF, data de nascimento, CEP). Exception: "Já sou
+  cliente" path never gets Texto 0.1.
+- Náutico: 6 questions; Essor defaults appear ONLY in the summary
+  (Texto 9N). Missing required data -> Texto 14, never advance.
+- Business hours (America/Sao_Paulo 08:30-18:00): Texto 10 inside,
+  Texto 10F outside.
+- 2 failed understandings -> Texto 13.1 + forward to Michel (Texto 5.4
+  behaviour). Missing required data is NOT an error (Texto 14).
+- MENU / VOLTAR at any time returns to Texto 1 + main list.
+- Scope: only Nobre Corretora subjects (seguros, cotações, clientes).
+"""
+
+import re
+import unicodedata
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from texts import (
+    MAIN_LIST, RAMO_LIST, JA_SOU_LIST, DUVIDA_LIST,
+    TEXTO_0, TEXTO_0_1, TEXTO_0_2, TEXTO_1, TEXTO_2,
+    TEXTO_3N, TEXTO_3N_1, TEXTO_3N_2, TEXTO_3N_2_OUTRO, TEXTO_3N_3,
+    TEXTO_3N_4, TEXTO_3N_5, TEXTO_3N_6, TEXTO_9N_TEMPLATE,
+    TEXTO_3A, TEXTO_3A_1, TEXTO_3A_2, TEXTO_3A_3, TEXTO_3A_4, TEXTO_3A_5,
+    TEXTO_3A_6, TEXTO_3A_7,
+    TEXTO_3R, TEXTO_3S, TEXTO_3V, TEXTO_3E, TEXTO_3O,
+    TEXTO_4, TEXTO_4_1, TEXTO_4_2, TEXTO_4_3, TEXTO_4_6, TEXTO_4_7, TEXTO_4_8,
+    TEXTO_5, TEXTO_5_1, TEXTO_5_2, TEXTO_5_3, TEXTO_5_4, TEXTO_5_5,
+    TEXTO_5_6_TEMPLATE, TEXTO_5_7,
+    TEXTO_9_TEMPLATE, TEXTO_10, TEXTO_10F, TEXTO_10_1, TEXTO_11,
+    TEXTO_13, TEXTO_13_1, TEXTO_14_TEMPLATE,
+)
+
+BR_TZ = ZoneInfo("America/Sao_Paulo")
+BUSINESS_START = (8, 30)
+BUSINESS_END = (18, 0)
+
+# ---------------------------------------------------------------- helpers
+
+def norm(s):
+    """Lowercase, strip accents, collapse whitespace — for matching only."""
+    s = (s or "").strip().lower()
+    s = "".join(c for c in unicodedata.normalize("NFD", s)
+                if unicodedata.category(c) != "Mn")
+    return re.sub(r"\s+", " ", s)
+
+
+def first_name(full):
+    parts = (full or "").strip().split()
+    return parts[0] if parts else "você"
+
+
+def in_business_hours(now=None):
+    now = now or datetime.now(BR_TZ)
+    start = now.replace(hour=BUSINESS_START[0], minute=BUSINESS_START[1],
+                        second=0, microsecond=0)
+    end = now.replace(hour=BUSINESS_END[0], minute=BUSINESS_END[1],
+                      second=0, microsecond=0)
+    return start <= now < end
+
+
+def text_msg(body):
+    return {"type": "text", "text": {"preview_url": False, "body": body}}
+
+
+def list_msg(body, button_text, options, section_title="Opções"):
+    rows = [{"id": oid, "title": title} for oid, title in options]
+    return {
+        "type": "interactive",
+        "interactive": {
+            "type": "list",
+            "body": {"text": body},
+            "action": {
+                "button": button_text,
+                "sections": [{"title": section_title, "rows": rows}],
+            },
+        },
+    }
+
+
+def buttons_msg(body, buttons):
+    """buttons: list of (id, title<=20 chars)."""
+    return {
+        "type": "interactive",
+        "interactive": {
+            "type": "button",
+            "body": {"text": body},
+            "action": {
+                "buttons": [
+                    {"type": "reply", "reply": {"id": bid, "title": title}}
+                    for bid, title in buttons
+                ]
+            },
+        },
+    }
+
+
+def main_list_msg(body):
+    return list_msg(body, "Escolher", MAIN_LIST)
+
+
+# ---------------------------------------------------------------- session
+
+def new_session(sender):
+    return {
+        "sender": sender,
+        "state": "new",          # see engine states below
+        "tags": [],
+        "data": {},              # collected quote/client data
+        "branch": None,          # nautico | auto | residencial | ...
+        "step": None,            # current question key
+        "lgpd_done": False,
+        "lgpd_pending": None,    # state to resume after LGPD "Sim"
+        "errors": 0,             # consecutive un-understood replies
+        "paused": None,          # None | "michel" | "pessoal"
+        "paused_at": None,
+        "last_message_at": None,
+        "first_name": None,
+    }
+
+
+# ---------------------------------------------------------------- engine
+
+class Engine:
+    def __init__(self, now=None):
+        self.now = now  # injectable datetime for tests
+
+    # -- public entry -------------------------------------------------
+    def handle(self, session, text=None, interactive_id=None, sender_name=None):
+        """Returns (outbound_payloads, updated_session)."""
+        out = []
+        session["last_message_at"] = (self.now or datetime.now(BR_TZ)).isoformat()
+
+        # Paused conversations: bot stays silent (Michel is talking).
+        # Only a fresh "quero falar com o Michel" / Pessoal re-affirms pause.
+        if session.get("paused"):
+            return self._handle_paused(session, text, interactive_id)
+
+        # Global shortcuts, valid in any state (doc §3 / §4).
+        t = norm(text or "")
+        if interactive_id == "main_pessoal" or t == "pessoal":
+            return self._to_pessoal(session)
+        if ("falar com o michel" in t or "quero falar com o michel" in t
+                or interactive_id == "ja_michel"):
+            return self._to_michel(session)
+        if t in ("menu", "voltar") or interactive_id == "voltar_menu":
+            session.update(state="idle", step=None, branch=None)
+            return [main_list_msg(TEXTO_1)], session
+
+        state = session.get("state", "new")
+
+        if state in ("new", "idle"):
+            return self._handle_first(session, text, interactive_id, sender_name)
+        if state == "awaiting_ramo":
+            return self._handle_ramo(session, text, interactive_id)
+        if state == "awaiting_lgpd":
+            return self._handle_lgpd(session, text, interactive_id)
+        if state == "collecting":
+            return self._handle_collect(session, text, interactive_id)
+        if state == "awaiting_summary":
+            return self._handle_summary(session, text, interactive_id)
+        if state == "duvida_menu":
+            return self._handle_duvida_menu(session, text, interactive_id)
+        if state == "duvida_resolveu":
+            return self.handle_resolveu(session, text, interactive_id)
+        if state == "duvida_free":
+            return self._handle_duvida_free(session, text, interactive_id)
+        if state == "ja_sou_menu":
+            return self._handle_ja_sou_menu(session, text, interactive_id)
+        if state == "ja_sou_collect":
+            return self._handle_ja_sou_collect(session, text, interactive_id)
+        if state == "awaiting_correction":
+            return self._handle_correction(session, text, interactive_id)
+        if state == "done":
+            # Conversation finished; a new message restarts from the menu.
+            session.update(state="idle", step=None)
+            return self._handle_first(session, text, interactive_id, sender_name)
+        return [main_list_msg(TEXTO_1)], session
+
+    # -- forwarding / pausing -----------------------------------------
+    def _to_pessoal(self, session):
+        session.update(state="paused", paused="pessoal",
+                       paused_at=session["last_message_at"])
+        session["tags"] = sorted(set(session.get("tags", []))
+                                 | {"pessoal", "encaminhado-michel"})
+        # Texto 5.7 is the ONLY message in this path.
+        return [text_msg(TEXTO_5_7)], session
+
+    def _to_michel(self, session):
+        session.update(state="paused", paused="michel",
+                       paused_at=session["last_message_at"])
+        session["tags"] = sorted(set(session.get("tags", []))
+                                 | {"encaminhado-michel"})
+        return [text_msg(TEXTO_5_4)], session
+
+    def _handle_paused(self, session, text, interactive_id):
+        # Bot stays silent while Michel attends. Exception: a new
+        # "Pessoal" keeps the permanent exclusion; anything else is
+        # left for Michel (no automatic reply, no reminder).
+        return [], session
+
+    # -- first message / idle -----------------------------------------
+    def _handle_first(self, session, text, interactive_id, sender_name):
+        t = norm(text or "")
+        iid = interactive_id or ""
+
+        if iid == "main_cotacao" or _is_quote_intent(t):
+            return self._start_quote(session, text)
+        if iid == "main_duvida" or t in ("2", "duvida", "pergunta"):
+            session.update(state="duvida_menu")
+            return [list_msg(TEXTO_4, "Ver dúvidas", DUVIDA_LIST)], session
+        if iid == "main_ja_sou" or t in ("3", "ja sou cliente", "sou cliente",
+                                         "minha apolice"):
+            session.update(state="ja_sou_menu")
+            return [list_msg(TEXTO_5, "Escolher", JA_SOU_LIST)], session
+        if iid == "main_pessoal":
+            return self._to_pessoal(session)
+        if _is_greeting_only(t):
+            session.update(state="idle")
+            return [main_list_msg(TEXTO_0)], session
+        if t in ("1", "cotacao", "quero cotar", "preco", "cotar"):
+            return self._start_quote(session, text)
+        if not text:
+            session.update(state="idle")
+            return [main_list_msg(TEXTO_0)], session
+        # Ambiguous: short confirmation question (Texto 0.2).
+        session.update(state="idle")
+        return [main_list_msg(TEXTO_0_2)], session
+
+    # -- quote start ---------------------------------------------------
+    def _handle_ramo(self, session, text, interactive_id):
+        mapping = {
+            "ramo_nautico": "nautico", "ramo_auto": "auto",
+            "ramo_residencial": "residencial", "ramo_saude": "saude",
+            "ramo_vida": "vida", "ramo_empresarial": "empresarial",
+            "ramo_outro": "outro",
+        }
+        branch = mapping.get(interactive_id) or _detect_branch(norm(text or ""))
+        if branch == "nautico":
+            return self._start_nautico(session, text)
+        if branch == "auto":
+            return self._start_auto(session)
+        if branch in ("residencial", "saude", "vida", "empresarial", "outro"):
+            return self._start_other_branch(session, branch)
+        return [list_msg(TEXTO_2, "Ver seguros", RAMO_LIST)], session
+
+    def _start_quote(self, session, text):
+        t = norm(text or "")
+        branch = _detect_branch(t)
+        if branch == "nautico":
+            return self._start_nautico(session, text)
+        if branch == "auto":
+            return self._start_auto(session)
+        if branch in ("residencial", "saude", "vida", "empresarial", "outro"):
+            return self._start_other_branch(session, branch)
+        # Branch not clear yet: Texto 2 + 7-option list.
+        session.update(state="awaiting_ramo")
+        return [list_msg(TEXTO_2, "Ver seguros", RAMO_LIST)], session
+
+    def _start_nautico(self, session, text):
+        session.update(state="collecting", branch="nautico",
+                       data=_extract_nautico(text))
+        d = session["data"]
+        intro = [buttons_msg(TEXTO_3N, [
+            ("vamos_la_nautico", "Vamos lá"),
+            ("voltar_menu", "Voltar ao menu"),
+        ])]
+        # Next missing datum, in order. Modelo is not personal data, so it
+        # may be asked BEFORE the LGPD notice (doc §4.1).
+        if not d.get("modelo"):
+            session["step"] = "modelo"
+            return intro + [text_msg(TEXTO_3N_3)], session
+        out, session = self._ask_nautico_next(session)
+        return intro + out, session
+
+    def _ask_nautico_next(self, session):
+        d = session["data"]
+        order = [
+            ("nome", TEXTO_3N_1, True),
+            ("fabricante", TEXTO_3N_2, False),
+            ("modelo", TEXTO_3N_3, False),
+            ("ano", TEXTO_3N_4, False),
+            ("valor", TEXTO_3N_5, False),
+            ("pernoite", TEXTO_3N_6, False),
+        ]
+        for key, question, is_personal in order:
+            if not d.get(key):
+                if is_personal and not session.get("lgpd_done"):
+                    session.update(state="awaiting_lgpd",
+                                   lgpd_pending=("nautico", key))
+                    return [buttons_msg(TEXTO_0_1, [
+                        ("lgpd_sim", "Sim, continuar"),
+                        ("lgpd_nao", "Não, obrigado"),
+                    ])], session
+                session["step"] = key
+                session["state"] = "collecting"
+                if key == "fabricante":
+                    return [buttons_msg(question, [
+                        ("fab_seadoo", "Sea-Doo"),
+                        ("fab_yamaha", "Yamaha"),
+                        ("fab_outro", "Outro"),
+                    ])], session
+                return [text_msg(question)], session
+        # All six collected -> summary (Texto 9N), Essor params only here.
+        session.update(state="awaiting_summary", step=None)
+        summary = TEXTO_9N_TEMPLATE.format(
+            primeiro_nome=first_name(d.get("nome")),
+            nome=d["nome"], fabricante=d["fabricante"], modelo=d["modelo"],
+            ano=d["ano"], valor=d["valor"], pernoite=d["pernoite"])
+        return [buttons_msg(summary, [
+            ("confirmar_enviar", "Confirmar e enviar"),
+            ("corrigir", "Corrigir um dado"),
+            ("cancelar", "Cancelar"),
+        ])], session
+
+    def _start_auto(self, session):
+        session.update(state="collecting", branch="auto", data={})
+        # First Auto question asks for the name -> personal data -> LGPD first.
+        session.update(state="awaiting_lgpd", lgpd_pending=("auto", "nome"))
+        return [text_msg(TEXTO_3A), buttons_msg(TEXTO_0_1, [
+            ("lgpd_sim", "Sim, continuar"),
+            ("lgpd_nao", "Não, obrigado"),
+        ])], session
+
+    def _start_other_branch(self, session, branch):
+        session.update(state="collecting", branch=branch, data={})
+        intro = {"residencial": TEXTO_3R, "saude": TEXTO_3S,
+                 "vida": TEXTO_3V, "empresarial": TEXTO_3E,
+                 "outro": TEXTO_3O}[branch]
+        # These checklists start with personal data (nome/CEP) -> LGPD first,
+        # except "outro", which is free text forwarded to a human.
+        if branch == "outro":
+            session["step"] = "descricao"
+            return [text_msg(intro)], session
+        session.update(state="awaiting_lgpd",
+                       lgpd_pending=(branch, "inicio"))
+        return [buttons_msg(TEXTO_0_1, [
+            ("lgpd_sim", "Sim, continuar"),
+            ("lgpd_nao", "Não, obrigado"),
+        ])], session
+
+    # -- LGPD ----------------------------------------------------------
+    def _handle_lgpd(self, session, text, interactive_id):
+        t = norm(text or "")
+        if interactive_id == "lgpd_nao" or t in ("nao", "nao, obrigado"):
+            session.update(state="done", lgpd_pending=None)
+            return [text_msg(TEXTO_10_1)], session
+        if interactive_id == "lgpd_sim" or t in ("sim", "sim, continuar"):
+            session["lgpd_done"] = True
+            pending = session.get("lgpd_pending") or (None, None)
+            branch, key = pending
+            session["lgpd_pending"] = None
+            if branch == "nautico":
+                session.update(state="collecting")
+                return self._ask_nautico_next(session)
+            if branch == "auto":
+                session.update(state="collecting", step="nome")
+                return [text_msg(TEXTO_3A_1)], session
+            if branch in ("residencial", "saude", "vida", "empresarial"):
+                intro = {"residencial": TEXTO_3R, "saude": TEXTO_3S,
+                         "vida": TEXTO_3V, "empresarial": TEXTO_3E}[branch]
+                session.update(state="collecting", step="dados")
+                return [text_msg(intro)], session
+        # Unclear answer: repeat the LGPD question once.
+        return [buttons_msg(TEXTO_0_1, [
+            ("lgpd_sim", "Sim, continuar"),
+            ("lgpd_nao", "Não, obrigado"),
+        ])], session
+
+    # -- collection ----------------------------------------------------
+    def _handle_collect(self, session, text, interactive_id):
+        branch = session.get("branch")
+        if branch == "nautico":
+            return self._collect_nautico(session, text, interactive_id)
+        if branch == "auto":
+            return self._collect_auto(session, text, interactive_id)
+        return self._collect_other(session, text, interactive_id)
+
+    def _collect_nautico(self, session, text, interactive_id):
+        step = session.get("step")
+        d = session["data"]
+        raw = (text or "").strip()
+
+        if interactive_id == "vamos_la_nautico":
+            # "Vamos lá" just confirms start: re-ask the current question.
+            return self._ask_nautico_next(session) \
+                if d.get("modelo") else [text_msg(TEXTO_3N_3)], session
+
+        if step == "fabricante":
+            if interactive_id == "fab_seadoo":
+                d["fabricante"] = "Sea-Doo"
+            elif interactive_id == "fab_yamaha":
+                d["fabricante"] = "Yamaha"
+            elif interactive_id == "fab_outro":
+                session["step"] = "fabricante_outro"
+                return [text_msg(TEXTO_3N_2_OUTRO)], session
+            elif norm(raw) in ("sea-doo", "seadoo", "sea doo"):
+                d["fabricante"] = "Sea-Doo"
+            elif norm(raw) == "yamaha":
+                d["fabricante"] = "Yamaha"
+            elif raw:
+                d["fabricante"] = raw
+            else:
+                return self._not_understood(session, TEXTO_3N_2)
+        elif step == "fabricante_outro":
+            if raw:
+                d["fabricante"] = raw
+            else:
+                return self._not_understood(session, TEXTO_3N_2_OUTRO)
+        elif step == "nome":
+            if len(raw.split()) >= 2:
+                d["nome"] = raw
+                session["first_name"] = first_name(raw)
+            else:
+                return self._missing(session, "nome completo do proprietário",
+                                     "Ex.: Maria Silva Santos")
+        elif step == "modelo":
+            if raw:
+                d["modelo"] = raw
+                # Model may have been given with the manufacturer in the
+                # same message; keep fabricante if already extracted.
+            else:
+                return self._missing(session, "modelo do jetski",
+                                     "Ex.: GTI 130, GTX 170, RXP-X 300")
+        elif step == "ano":
+            if re.fullmatch(r"\d{4}", raw or "") and 1990 <= int(raw) <= \
+                    (self.now or datetime.now(BR_TZ)).year + 1:
+                d["ano"] = raw
+            else:
+                return self._not_understood(
+                    session, TEXTO_3N_4 + "\n\nEscreva só o ano. Ex.: 2023.")
+        elif step == "valor":
+            digits = re.sub(r"[^\d]", "", raw or "")
+            if digits and int(digits) > 0:
+                d["valor"] = f"{int(digits):,}".replace(",", ".")
+            else:
+                return [text_msg(
+                    "Só o valor, por favor. Ex.: 85000.")], session
+        elif step == "pernoite":
+            cep = re.sub(r"[^\d]", "", raw or "")
+            if len(cep) == 8:
+                d["pernoite"] = f"CEP {cep[:5]}-{cep[5:]}"
+            elif raw:
+                d["pernoite"] = raw  # marina name
+            else:
+                return self._missing(session, "CEP de pernoite ou nome da marina",
+                                     "Ex.: 11270-075 ou Marina Fibramar")
+        else:
+            return self._ask_nautico_next(session)
+
+        session["errors"] = 0
+        return self._ask_nautico_next(session)
+
+    def _collect_auto(self, session, text, interactive_id):
+        step = session.get("step")
+        d = session["data"]
+        raw = (text or "").strip()
+        steps = ["nome", "cpf", "nascimento", "cep", "placa", "uso",
+                 "garagem", "seguro_atual"]
+        questions = {"nome": TEXTO_3A_1, "cpf": TEXTO_3A_2,
+                     "nascimento": TEXTO_3A_3, "cep": TEXTO_3A_4,
+                     "placa": TEXTO_3A_5, "uso": TEXTO_3A_6,
+                     "garagem": TEXTO_3A_7, "seguro_atual": TEXTO_3A_7}
+
+        if step == "nome":
+            if len(raw.split()) >= 2:
+                d["nome"] = raw
+                session["first_name"] = first_name(raw)
+            else:
+                return self._missing(session, "nome completo",
+                                     "Ex.: Maria Silva Santos")
+        elif step == "cpf":
+            digits = re.sub(r"[^\d]", "", raw or "")
+            if len(digits) == 11:
+                d["cpf"] = digits
+            else:
+                return self._not_understood(
+                    session, TEXTO_3A_2 + "\n\nEscreva só os números. Ex.: 00000000000.")
+        elif step == "nascimento":
+            if re.fullmatch(r"\d{2}/\d{2}/\d{4}", raw or ""):
+                d["nascimento"] = raw
+            else:
+                return self._not_understood(session, TEXTO_3A_3)
+        elif step == "cep":
+            digits = re.sub(r"[^\d]", "", raw or "")
+            if len(digits) == 8:
+                d["cep"] = digits
+            else:
+                return self._not_understood(session, TEXTO_3A_4)
+        elif step == "placa":
+            if norm(raw) == "sem placa":
+                d["placa"] = "SEM PLACA"
+                session["step"] = "marca"
+                return [text_msg("Qual é a marca do carro?")], session
+            if re.fullmatch(r"[A-Za-z]{3}\d{4}|[A-Za-z]{3}\d[A-Za-z]\d{2}",
+                            (raw or "").replace("-", "").replace(" ", "")):
+                d["placa"] = raw.upper()
+            else:
+                return self._not_understood(session, TEXTO_3A_5)
+        elif step in ("marca", "modelo_carro", "ano_carro"):
+            if raw:
+                d[step] = raw
+                nxt = {"marca": "modelo_carro",
+                       "modelo_carro": "ano_carro",
+                       "ano_carro": "uso"}[step]
+                session["step"] = nxt
+                if nxt == "uso":
+                    return [buttons_msg(TEXTO_3A_6, [
+                        ("uso_particular", "Particular"),
+                        ("uso_trabalho", "Trabalho"),
+                        ("uso_app", "Aplicativo / Entrega"),
+                    ])], session
+                prompts = {"modelo_carro": "Qual é o modelo completo do carro?",
+                           "ano_carro": "Qual é o ano / modelo do carro?"}
+                return [text_msg(prompts[nxt])], session
+            return self._missing(session, "marca, modelo e ano do carro",
+                                 "Ex.: Toyota Corolla 2022")
+        elif step == "uso":
+            mapping = {"uso_particular": "Particular",
+                       "uso_trabalho": "Trabalho",
+                       "uso_app": "Aplicativo / Entrega"}
+            val = mapping.get(interactive_id) or raw
+            if val:
+                d["uso"] = val
+                session["step"] = "garagem"
+                return [buttons_msg(
+                    "O carro fica em garagem fechada à noite?", [
+                        ("garagem_sim", "Sim"), ("garagem_nao", "Não")])], session
+            return self._not_understood(session, TEXTO_3A_6)
+        elif step == "garagem":
+            if interactive_id in ("garagem_sim", "garagem_nao") or norm(raw) in ("sim", "nao"):
+                d["garagem"] = "Sim" if interactive_id == "garagem_sim" or norm(raw) == "sim" else "Não"
+                session["step"] = "seguro_atual"
+                return [buttons_msg("Você já tem seguro auto hoje?", [
+                    ("seg_renovacao", "Sim, renovação"),
+                    ("seg_novo", "Não, seguro novo")])], session
+            return self._not_understood(session, TEXTO_3A_7)
+        elif step == "seguro_atual":
+            if interactive_id == "seg_renovacao":
+                d["seguro_atual"] = "Renovação"
+            elif interactive_id == "seg_novo":
+                d["seguro_atual"] = "Seguro novo"
+            elif raw:
+                d["seguro_atual"] = raw
+            else:
+                return self._not_understood(session, TEXTO_3A_7)
+        else:
+            session["step"] = "nome"
+            return [text_msg(TEXTO_3A_1)], session
+
+        # advance to next step
+        idx = steps.index(step) if step in steps else -1
+        nxt = steps[idx + 1] if idx + 1 < len(steps) else None
+        session["errors"] = 0
+        if nxt is None:
+            return self._summary(session)
+        session["step"] = nxt
+        if nxt == "uso":
+            return [buttons_msg(TEXTO_3A_6, [
+                ("uso_particular", "Particular"),
+                ("uso_trabalho", "Trabalho"),
+                ("uso_app", "Aplicativo / Entrega")])], session
+        if nxt in ("garagem", "seguro_atual"):
+            return [text_msg(questions[nxt])], session
+        return [text_msg(questions[nxt])], session
+
+    def _collect_other(self, session, text, interactive_id):
+        branch = session.get("branch")
+        raw = (text or "").strip()
+        if branch == "outro":
+            if raw:
+                session["data"]["descricao"] = raw
+                session.update(state="paused", paused="michel",
+                               paused_at=session["last_message_at"])
+                session["tags"] = sorted(set(session.get("tags", []))
+                                         | {"outro-ramo", "encaminhado-michel"})
+                return [text_msg(
+                    "Obrigado! Já passei sua solicitação para a nossa equipe, "
+                    "que vai te responder por aqui.")], session
+            return self._not_understood(session, TEXTO_3O)
+        if raw:
+            session["data"]["resposta"] = raw
+            session["data"]["campos"] = raw
+            return self._summary(session)
+        return self._not_understood(session, {
+            "residencial": TEXTO_3R, "saude": TEXTO_3S,
+            "vida": TEXTO_3V, "empresarial": TEXTO_3E}[branch])
+
+    # -- summary / confirmation ---------------------------------------
+    def _summary(self, session):
+        branch = session.get("branch")
+        d = session["data"]
+        if branch == "nautico":
+            return self._ask_nautico_next(session)
+        labels = {
+            "residencial": "RESIDENCIAL", "saude": "SAÚDE", "vida": "VIDA",
+            "empresarial": "EMPRESARIAL", "auto": "AUTO",
+        }
+        if branch == "auto":
+            linhas = "\n".join(
+                f"• {k}: {v}" for k, v in [
+                    ("Nome", d.get("nome")), ("CPF", d.get("cpf")),
+                    ("Nascimento", d.get("nascimento")), ("CEP", d.get("cep")),
+                    ("Placa", d.get("placa")), ("Uso", d.get("uso")),
+                    ("Garagem", d.get("garagem")),
+                    ("Seguro atual", d.get("seguro_atual")),
+                ] if v)
+        else:
+            linhas = f"• Dados informados: {d.get('resposta', '')}"
+        session.update(state="awaiting_summary", step=None)
+        summary = TEXTO_9_TEMPLATE.format(
+            primeiro_nome=first_name(d.get("nome")),
+            ramo=labels.get(branch, branch or "").upper(), linhas=linhas)
+        return [buttons_msg(summary, [
+            ("confirmar_enviar", "Confirmar e enviar"),
+            ("corrigir", "Corrigir um dado"),
+            ("cancelar", "Cancelar"),
+        ])], session
+
+    def _handle_summary(self, session, text, interactive_id):
+        if interactive_id == "confirmar_enviar" or norm(text or "") in (
+                "confirmar", "confirmar e enviar"):
+            session.update(state="done", step=None)
+            session["tags"] = sorted(set(session.get("tags", []))
+                                     | {"cotacao-solicitada"})
+            # Inside business hours -> Texto 10, outside -> Texto 10F.
+            return [text_msg(TEXTO_10 if in_business_hours(self.now)
+                             else TEXTO_10F)], session
+        if interactive_id == "corrigir" or norm(text or "") == "corrigir um dado":
+            session.update(state="awaiting_correction")
+            fields = list(session["data"].keys())
+            return [text_msg(
+                "Qual dado você quer corrigir? Escreva o nome do dado "
+                f"(ex.: {', '.join(fields)}).")], session
+        if interactive_id == "cancelar" or norm(text or "") == "cancelar":
+            session.update(state="done", step=None)
+            return [text_msg(TEXTO_10_1)], session
+        return [buttons_msg("Está tudo correto?", [
+            ("confirmar_enviar", "Confirmar e enviar"),
+            ("corrigir", "Corrigir um dado"),
+            ("cancelar", "Cancelar")])], session
+
+    def _handle_correction(self, session, text, interactive_id):
+        raw = norm(text or "")
+        d = session["data"]
+        # Find which field the client wants to correct.
+        for key in list(d.keys()):
+            if key in raw or norm(key) in raw:
+                d.pop(key, None)
+                session.update(state="collecting")
+                if session.get("branch") == "nautico":
+                    return self._ask_nautico_next(session)
+                return self._summary(session)
+        return [text_msg(
+            "Não encontrei esse dado. Escreva o nome do dado que você quer "
+            "corrigir.")], session
+
+    # -- dúvidas --------------------------------------------------------
+    def _handle_duvida_menu(self, session, text, interactive_id):
+        mapping = {
+            "duvida_como_funciona": TEXTO_4_1,
+            "duvida_documentos": TEXTO_4_2,
+            "duvida_pagamento": TEXTO_4_3,
+        }
+        if interactive_id in mapping:
+            session.update(state="duvida_resolveu")
+            return [text_msg(mapping[interactive_id]),
+                    buttons_msg(TEXTO_4_8, [
+                        ("resolveu_sim", "Sim, obrigado"),
+                        ("falar_michel", "Falar com o Michel"),
+                        ("quero_cotacao", "Quero uma cotação")])], session
+        if interactive_id == "duvida_outra":
+            session.update(state="duvida_free")
+            return [text_msg(TEXTO_4_6)], session
+        t = norm(text or "")
+        if "como funciona" in t:
+            return self._handle_duvida_menu(session, None, "duvida_como_funciona")
+        if "documento" in t:
+            return self._handle_duvida_menu(session, None, "duvida_documentos")
+        if "pagamento" in t or "parcelamento" in t:
+            return self._handle_duvida_menu(session, None, "duvida_pagamento")
+        if t:
+            session.update(state="duvida_free")
+            return [text_msg(TEXTO_4_6)], session
+        return [list_msg(TEXTO_4, "Ver dúvidas", DUVIDA_LIST)], session
+
+    def _handle_duvida_free(self, session, text, interactive_id):
+        # The robot only answers the FAQ texts. A specific case goes to
+        # Michel (Texto 4.7) — never invent an answer.
+        raw = (text or "").strip()
+        if not raw:
+            return [text_msg(TEXTO_4_6)], session
+        session.update(state="paused", paused="michel",
+                       paused_at=session["last_message_at"])
+        session["tags"] = sorted(set(session.get("tags", []))
+                                 | {"encaminhado-michel"})
+        session["data"]["duvida"] = raw
+        return [buttons_msg(TEXTO_4_7, [
+            ("aguardar_michel", "Aguardar o Michel")])], session
+
+    # -- "resolveu?" after a FAQ answer --------------------------------
+    def handle_resolveu(self, session, text, interactive_id):
+        if interactive_id == "resolveu_sim":
+            session.update(state="done")
+            return [text_msg(TEXTO_10_1)], session
+        if interactive_id == "falar_michel":
+            return self._to_michel(session)
+        if interactive_id == "quero_cotacao":
+            return self._start_quote(session, text)
+        return [buttons_msg(TEXTO_4_8, [
+            ("resolveu_sim", "Sim, obrigado"),
+            ("falar_michel", "Falar com o Michel"),
+            ("quero_cotacao", "Quero uma cotação")])], session
+
+    # -- Já sou cliente --------------------------------------------------
+    def _handle_ja_sou_menu(self, session, text, interactive_id):
+        if interactive_id == "ja_assistencia":
+            session.update(state="paused", paused="michel",
+                           paused_at=session["last_message_at"])
+            session["tags"] = sorted(set(session.get("tags", []))
+                                     | {"assistencia-sinistro",
+                                        "encaminhado-michel"})
+            return [text_msg(TEXTO_5_1)], session
+        if interactive_id == "ja_boleto":
+            session.update(state="ja_sou_collect", step="boleto")
+            return [text_msg(TEXTO_5_2)], session
+        if interactive_id == "ja_renovacao":
+            session.update(state="ja_sou_collect", step="renovacao")
+            return [text_msg(TEXTO_5_3)], session
+        if interactive_id == "ja_michel":
+            return self._to_michel(session)
+        if interactive_id == "ja_outro":
+            session.update(state="ja_sou_collect", step="outro")
+            return [text_msg(TEXTO_5_5)], session
+        t = norm(text or "")
+        if "sinistro" in t or "assistencia" in t:
+            return self._handle_ja_sou_menu(session, None, "ja_assistencia")
+        if "boleto" in t or "segunda via" in t:
+            return self._handle_ja_sou_menu(session, None, "ja_boleto")
+        if "renovacao" in t:
+            return self._handle_ja_sou_menu(session, None, "ja_renovacao")
+        if "falar com o michel" in t:
+            return self._to_michel(session)
+        if t:
+            session.update(state="ja_sou_collect", step="outro")
+            return [text_msg(TEXTO_5_5)], session
+        return [list_msg(TEXTO_5, "Escolher", JA_SOU_LIST)], session
+
+    def _handle_ja_sou_collect(self, session, text, interactive_id):
+        raw = (text or "").strip()
+        if not raw:
+            return [text_msg(TEXTO_5_5)], session
+        session["data"]["pedido"] = raw
+        session["data"]["tipo_pedido"] = session.get("step")
+        # The reply usually starts with the client's name ("Maria Teste, ...").
+        first_part = raw.split(",")[0].strip()
+        if len(first_part.split()) >= 2:
+            session["data"]["nome"] = first_part
+            session["first_name"] = first_name(first_part)
+        session.update(state="paused", paused="michel",
+                       paused_at=session["last_message_at"])
+        session["tags"] = sorted(set(session.get("tags", []))
+                                 | {"ja-sou-cliente", "encaminhado-michel"})
+        name = session["data"].get("nome") or session.get("first_name") or "você"
+        return [text_msg(TEXTO_5_6_TEMPLATE.format(
+            primeiro_nome=first_name(name)))], session
+
+    # -- errors / missing data -------------------------------------------
+    def _not_understood(self, session, retry_question):
+        session["errors"] = session.get("errors", 0) + 1
+        if session["errors"] >= 2:
+            session["errors"] = 0
+            out = [text_msg(TEXTO_13_1)]
+            more, session = self._to_michel(session)
+            return out + more, session
+        return [text_msg(TEXTO_13), text_msg(retry_question)], session
+
+    def _missing(self, session, dado, exemplo):
+        # Missing required data is NOT an error: Texto 14, ask again.
+        return [buttons_msg(
+            TEXTO_14_TEMPLATE.format(dado_em_falta=dado,
+                                     exemplo_do_dado=exemplo), [
+                ("vou_enviar_agora", "Vou enviar agora"),
+                ("voltar_menu", "Voltar ao menu")])], session
+
+
+# ---------------------------------------------------------------- intent
+
+def _is_greeting_only(t):
+    return t in ("oi", "ola", "bom dia", "boa tarde", "boa noite", "hey",
+                 "me indicaram seu contato", "me indicaram", "indicacao",
+                 "oi, tudo bem", "ola, tudo bem") or t.startswith("me indicaram")
+
+
+def _is_quote_intent(t):
+    return any(k in t for k in (
+        "cotar", "cotacao", "quero um seguro", "quero o seguro",
+        "seguro do meu", "seguro da minha", "seguro para",
+        "quanto custa o seguro", "quanto fica o seguro",
+        "sea-doo", "seadoo", "jetski", "jet ski", "embarcacao",
+        "seguro auto", "seguro residencial", "seguro de saude",
+        "seguro de vida", "seguro empresarial"))
+
+
+def _detect_branch(t):
+    if any(k in t for k in ("sea-doo", "seadoo", "jetski", "jet ski",
+                            "nautico", "embarcacao", "lancha")):
+        return "nautico"
+    if "auto" in t or "carro" in t:
+        return "auto"
+    if "residencial" in t or "imovel" in t or "casa" in t or "apartamento" in t:
+        return "residencial"
+    if "saude" in t or "plano de saude" in t:
+        return "saude"
+    if "vida" in t:
+        return "vida"
+    if "empresarial" in t or "empresa" in t:
+        return "empresarial"
+    if _is_quote_intent(t):
+        return "outro"
+    return None
+
+
+def _extract_nautico(text):
+    """Pull fabricante/modelo already given in the first message."""
+    d = {}
+    t = norm(text or "")
+    if "sea-doo" in t or "seadoo" in t or "sea doo" in t:
+        d["fabricante"] = "Sea-Doo"
+    elif "yamaha" in t:
+        d["fabricante"] = "Yamaha"
+    m = re.search(r"\b(gtx|gti|rxp[-\s]?x|fish pro|spark|wake)\s?(\d{3})?\b",
+                  t)
+    if m:
+        model = m.group(0).strip().upper().replace(" ", "")
+        model = re.sub(r"(GTX|GTI|RXP-X|RXPX)", r"\1 ", model).strip()
+        d["modelo"] = model
+    return d
