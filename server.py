@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""WhatsApp test webhook server — Nobre Corretora de Seguros (Meta Cloud API).
+
+Stdlib only (no pip dependencies). Run:
+    WHATSAPP_VERIFY_TOKEN=<token> python3 server.py
+See README.md for the full setup (token generation, tunnel, test numbers).
+
+Endpoints:
+  GET  /health            -> {"status": "ok", ...} (no auth, local check)
+  GET  /webhook           -> Meta webhook verification (hub.mode=subscribe)
+  POST /webhook           -> inbound WhatsApp messages (signature-checked
+                             when WHATSAPP_APP_SECRET is set)
+  GET  /sessions          -> debug view of current sessions (local use)
+  POST /admin/template    -> send an approved section-14 template (local use)
+
+Config is via environment variables ONLY — never hardcode a token:
+  WHATSAPP_VERIFY_TOKEN   token you invent and paste in the Meta dashboard
+  WHATSAPP_ACCESS_TOKEN   temporary test token from the Meta dashboard
+                          (absent = dry-run: replies are logged, not sent)
+  WHATSAPP_PHONE_NUMBER_ID  1469863952882701 (test number, safe default)
+  WHATSAPP_APP_SECRET     app secret, enables X-Hub-Signature-256 check
+  PORT                    default 3000
+  HOST                    default 127.0.0.1
+"""
+import hashlib
+import hmac
+import json
+import os
+import sys
+import urllib.request
+import urllib.error
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from flow import Engine, new_session, in_business_hours  # noqa: E402
+from texts import TEMPLATES  # noqa: E402
+
+BASE = Path(__file__).resolve().parent
+SESSIONS_FILE = BASE / "sessions.json"
+LOG_FILE = BASE / "logs" / "messages.jsonl"
+PROCESSED_FILE = BASE / "processed.json"
+
+VERIFY_TOKEN = os.environ.get("WHATSAPP_VERIFY_TOKEN", "")
+ACCESS_TOKEN = os.environ.get("WHATSAPP_ACCESS_TOKEN", "")
+PHONE_NUMBER_ID = os.environ.get("WHATSAPP_PHONE_NUMBER_ID",
+                                 "1469863952882701")
+APP_SECRET = os.environ.get("WHATSAPP_APP_SECRET", "")
+GRAPH_VERSION = "v21.0"
+
+engine = Engine()
+
+
+# ---------------------------------------------------------------- storage
+
+def _load_json(path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def _save_json(path, data):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                   encoding="utf-8")
+    tmp.replace(path)
+
+
+def load_sessions():
+    return _load_json(SESSIONS_FILE, {})
+
+
+def save_sessions(sessions):
+    _save_json(SESSIONS_FILE, sessions)
+
+
+def log_event(direction, sender, payload):
+    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    entry = {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "direction": direction,
+        "sender": sender,
+        "payload": payload,
+    }
+    with LOG_FILE.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+# ---------------------------------------------------------------- Meta API
+
+def send_to_meta(to, payload):
+    """Send one outbound payload. Dry-run (logged only) when no token."""
+    body = {"messaging_product": "whatsapp", "to": to, **payload}
+    log_event("outbound", to, body)
+    if not ACCESS_TOKEN:
+        print(f"[dry-run] would send to {to}: "
+              f"{json.dumps(body, ensure_ascii=False)[:300]}", flush=True)
+        return {"dry_run": True}
+    url = (f"https://graph.facebook.com/{GRAPH_VERSION}/"
+           f"{PHONE_NUMBER_ID}/messages")
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Authorization": f"Bearer {ACCESS_TOKEN}",
+                 "Content-Type": "application/json"},
+        method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        err = exc.read().decode("utf-8", "replace")
+        print(f"[meta-error] {exc.code}: {err}", flush=True)
+        log_event("meta_error", to, {"code": exc.code, "body": err})
+        return {"error": exc.code, "body": err}
+
+
+def build_template_payload(template_name, to, params, document_media_id=None):
+    """Section-14 approved template payload. params = [{{1}}, {{2}}, ...]."""
+    tpl = TEMPLATES[template_name]
+    payload = {
+        "type": "template",
+        "template": {
+            "name": template_name,
+            "language": {"code": tpl["language"]},
+            "components": [{
+                "type": "body",
+                "parameters": [{"type": "text", "text": str(p)}
+                               for p in params],
+            }],
+        },
+    }
+    if tpl.get("header_document") and document_media_id:
+        payload["template"]["components"].insert(0, {
+            "type": "header",
+            "parameters": [{"type": "document",
+                            "document": {"id": document_media_id}}],
+        })
+    return payload
+
+
+# ---------------------------------------------------------------- webhook
+
+def verify_signature(raw_body, signature):
+    if not APP_SECRET:
+        return True  # test mode: secret not configured yet
+    if not signature or not signature.startswith("sha256="):
+        return False
+    expected = hmac.new(APP_SECRET.encode("utf-8"), raw_body,
+                        hashlib.sha256).hexdigest()
+    return hmac.compare_digest("sha256=" + expected, signature)
+
+
+def process_inbound(payload):
+    """Handle one Meta webhook payload. Returns (http_status, summary)."""
+    sessions = load_sessions()
+    processed = _load_json(PROCESSED_FILE, [])
+    sent = 0
+    for entry in payload.get("entry", []):
+        for change in entry.get("changes", []):
+            value = change.get("value", {})
+            for msg in value.get("messages", []):
+                mid = msg.get("id")
+                if mid and mid in processed:
+                    continue
+                if mid:
+                    processed.append(mid)
+                sender = msg.get("from")
+                if not sender:
+                    continue
+                log_event("inbound", sender, msg)
+                session = sessions.get(sender) or new_session(sender)
+                text, interactive_id = None, None
+                if msg.get("type") == "text":
+                    text = msg.get("text", {}).get("body")
+                elif msg.get("type") == "interactive":
+                    inter = msg.get("interactive", {})
+                    if inter.get("type") == "list_reply":
+                        interactive_id = inter.get("list_reply", {}).get("id")
+                    elif inter.get("type") == "button_reply":
+                        interactive_id = inter.get("button_reply", {}).get("id")
+                    text = inter.get("list_reply", {}).get("title") or \
+                        inter.get("button_reply", {}).get("title")
+                # "duvida_resolveu" state is handled inside the engine.
+                outbounds, session = engine.handle(
+                    session, text=text, interactive_id=interactive_id,
+                    sender_name=value.get("contacts", [{}])[0]
+                    .get("profile", {}).get("name"))
+                sessions[sender] = session
+                for out in outbounds:
+                    send_to_meta(sender, out)
+                    sent += 1
+            # Statuses (delivered/read) are logged, not answered.
+            for st in value.get("statuses", []):
+                log_event("status", st.get("recipient_id"), st)
+    save_sessions(sessions)
+    _save_json(PROCESSED_FILE, processed[-500:])
+    return 200, {"processed": len(processed), "replies_sent": sent}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):  # keep stdout clean
+        sys.stderr.write("[http] " + fmt % args + "\n")
+
+    def _json(self, code, obj):
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        from urllib.parse import urlparse, parse_qs
+        parsed = urlparse(self.path)
+        if parsed.path == "/health":
+            return self._json(200, {
+                "status": "ok",
+                "dry_run": not bool(ACCESS_TOKEN),
+                "phone_number_id": PHONE_NUMBER_ID,
+                "verify_token_set": bool(VERIFY_TOKEN),
+                "app_secret_set": bool(APP_SECRET),
+                "business_hours_brasilia": in_business_hours(),
+            })
+        if parsed.path == "/webhook":
+            q = parse_qs(parsed.query)
+            mode = q.get("hub.mode", [""])[0]
+            token = q.get("hub.verify_token", [""])[0]
+            challenge = q.get("hub.challenge", [""])[0]
+            if mode == "subscribe" and token and token == VERIFY_TOKEN:
+                data = challenge.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            return self._json(403, {"error": "verification failed"})
+        if parsed.path == "/sessions":
+            sessions = load_sessions()
+            redacted = {
+                s: {"state": v.get("state"), "branch": v.get("branch"),
+                    "tags": v.get("tags"), "paused": v.get("paused"),
+                    "data": v.get("data"), "last_message_at": v.get("last_message_at")}
+                for s, v in sessions.items()
+            }
+            return self._json(200, redacted)
+        return self._json(404, {"error": "not found"})
+
+    def do_POST(self):
+        from urllib.parse import urlparse
+        parsed = urlparse(self.path)
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        raw = self.rfile.read(length) if length else b""
+        if parsed.path == "/webhook":
+            if not verify_signature(raw, self.headers.get("X-Hub-Signature-256")):
+                return self._json(401, {"error": "bad signature"})
+            try:
+                payload = json.loads(raw.decode("utf-8") or "{}")
+            except json.JSONDecodeError:
+                return self._json(400, {"error": "invalid json"})
+            code, summary = process_inbound(payload)
+            return self._json(code, summary)
+        if parsed.path == "/admin/template":
+            # Local operator use only: send an approved section-14 template.
+            try:
+                body = json.loads(raw.decode("utf-8") or "{}")
+            except json.JSONDecodeError:
+                return self._json(400, {"error": "invalid json"})
+            try:
+                payload = build_template_payload(
+                    body["template"], body["to"], body.get("params", []),
+                    body.get("document_media_id"))
+            except KeyError as exc:
+                return self._json(400, {"error": f"unknown template: {exc}"})
+            result = send_to_meta(body["to"], payload)
+            return self._json(200, result)
+        return self._json(404, {"error": "not found"})
+
+
+def main():
+    host = os.environ.get("HOST", "0.0.0.0")  # Render requires 0.0.0.0; override with HOST=127.0.0.1 for local runs
+    port = int(os.environ.get("PORT", "3000"))
+    if not VERIFY_TOKEN:
+        print("WARNING: WHATSAPP_VERIFY_TOKEN not set — webhook "
+              "verification will fail. Set it before configuring Meta.",
+              flush=True)
+    if not ACCESS_TOKEN:
+        print("INFO: WHATSAPP_ACCESS_TOKEN not set — running in DRY-RUN "
+              "mode: replies are logged, nothing is sent to WhatsApp.",
+              flush=True)
+    server = ThreadingHTTPServer((host, port), Handler)
+    print(f"WhatsApp test webhook listening on http://{host}:{port}",
+          flush=True)
+    print(f"  health:  http://{host}:{port}/health", flush=True)
+    print(f"  webhook: http://{host}:{port}/webhook", flush=True)
+    print(f"  dry-run: {not bool(ACCESS_TOKEN)}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopping.", flush=True)
+
+
+if __name__ == "__main__":
+    main()
