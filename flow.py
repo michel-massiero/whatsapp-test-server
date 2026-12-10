@@ -273,21 +273,19 @@ class Engine:
         return [list_msg(TEXTO_2, "Ver seguros", RAMO_LIST)], session
 
     def _start_nautico(self, session, text):
-        session.update(state="collecting", branch="nautico",
-                       data=_extract_nautico(text))
-        d = session["data"]
-        intro = [buttons_msg(TEXTO_3N, [
-            ("vamos_la_nautico", "Vamos lá"),
-            ("voltar_menu", "Voltar ao menu"),
-        ])]
-        # Next missing datum, in order. Modelo is not personal data, so it
-        # may be asked BEFORE the LGPD notice (doc §4.1).
-        if not d.get("modelo"):
-            session["step"] = "modelo"
-            return intro + [text_msg(TEXTO_3N_3)], session
-        out, session = self._ask_nautico_next(session)
-        return intro + out, session
-
+              # v3 doc: Texto 3N intro ONLY, with [Vamos lá] [Voltar ao menu].
+              # The first question (1 de 6, nome) comes only after "Vamos lá",
+              # via _ask_nautico_next — which shows the LGPD notice first,
+              # because nome is personal data. Never ask modelo (3 de 6) here:
+              # it would show out of order and make "Vamos lá" meaningless.
+              session.update(state="collecting", branch="nautico",
+                                                    data=_extract_nautico(text))
+              session["step"] = "inicio_nautico"
+              return [buttons_msg(TEXTO_3N, [
+                            ("vamos_la_nautico", "Vamos lá"),
+                            ("voltar_menu", "Voltar ao menu"),
+              ]], session
+      
     def _ask_nautico_next(self, session):
         d = session["data"]
         order = [
@@ -396,12 +394,13 @@ class Engine:
         d = session["data"]
         raw = (text or "").strip()
 
-        if interactive_id == "vamos_la_nautico":
-            # "Vamos lá" just confirms start: re-ask the current question.
-            return self._ask_nautico_next(session) \
-                if d.get("modelo") else [text_msg(TEXTO_3N_3)], session
+        if interactive_id == "vamos_la_nautico" or step == "inicio_nautico":
+                      # Intro confirmed (or free-text reply to the intro): advance
+                      # to the next missing datum in order — LGPD first when nome
+                      # is next, since nome is personal data.
+                      return self._ask_nautico_next(session)
 
-        if step == "fabricante":
+      if step == "fabricante":
             if interactive_id == "fab_seadoo":
                 d["fabricante"] = "Sea-Doo"
             elif interactive_id == "fab_yamaha":
