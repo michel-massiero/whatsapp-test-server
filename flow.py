@@ -831,8 +831,10 @@ def _detect_branch(t):
         return "vida"
     if "empresarial" in t or "empresa" in t:
         return "empresarial"
-    if _is_quote_intent(t):
-        return "outro"
+    # No recognised branch: return None so the caller shows the branch
+    # list (Texto 2). Never guess "outro" here — a bare "fazer cotação"
+    # or "quero cotar" has no branch in it, and "outro" is a list choice
+    # the client picks, not a fallback for an unclear request.
     return None
 
 
