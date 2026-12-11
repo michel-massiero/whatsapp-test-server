@@ -9,8 +9,11 @@ Rules implemented from the v3 document:
 - First message: clear intent skips the menu; greeting-only shows Texto 0
   + main list; ambiguity shows Texto 0.2 + main list.
 - Quote in first message takes priority over "Pessoal".
-- "Pessoal" (list or typed) -> Texto 5.7 only, paused permanently
-  (no 7-day reactivation).
+- Menu principal sem "Pessoal" (Michel, 2026-12-11): ninguém fica
+  fora do robô para sempre por clicar numa opção. "Pessoal" digitado
+  (ou botão antigo main_pessoal) -> Texto 5.7 e pausa temporária
+  "michel", com reativação após 7 dias. Só a lista de exceções é
+  permanente sem resposta.
 - "quero falar com o Michel" anywhere -> Texto 5.4, paused, 7-day
   reactivation or when Michel ends the attendance.
 - LGPD Texto 0.1 before the FIRST question that asks for personal data
@@ -144,7 +147,8 @@ def new_session(sender):
         "lgpd_done": False,
         "lgpd_pending": None,    # state to resume after LGPD "Sim"
         "errors": 0,             # consecutive un-understood replies
-        "paused": None,          # None | "michel" | "pessoal" | "excecao"
+        "paused": None,          # None | "michel" | "excecao"
+                                 # ("pessoal" legado = pausa michel)
         "paused_at": None,
         "last_message_at": None,
         "first_name": None,
@@ -169,8 +173,11 @@ class Engine:
 
         # Paused conversations: bot stays silent (Michel is talking).
         # "michel" pause reactivates after 7 days without any message in
-        # the conversation; "pessoal"/"excecao" never reactivate.
-        if session.get("paused") == "michel" and self._pause_expired(prev_last):
+        # the conversation. Legacy "pessoal" sessions (before the menu
+        # option was removed, Michel 2026-12-11) reactivate the same
+        # way; only "excecao" (exception list) never reactivates.
+        if session.get("paused") in ("michel", "pessoal") \
+                and self._pause_expired(prev_last):
             session.update(paused=None, paused_at=None, state="idle",
                            step=None, branch=None)
         elif session.get("paused"):
@@ -478,11 +485,15 @@ class Engine:
 
     # -- forwarding / pausing -----------------------------------------
     def _to_pessoal(self, session):
-        session.update(state="paused", paused="pessoal",
+        # Sem opção "Pessoal" no menu (Michel, 2026-12-11): quem digita
+        # "pessoal"/"é pessoal" (ou clica num botão antigo) é atendido
+        # pelo Michel agora, mas a pausa é temporária ("michel", volta
+        # após 7 dias) — nunca permanente. Permanente só a lista de
+        # exceções. Texto 5.7 continua sendo a única mensagem aqui.
+        session.update(state="paused", paused="michel",
                        paused_at=session["last_message_at"])
         session["tags"] = sorted(set(session.get("tags", []))
                                  | {"pessoal", "encaminhado-michel"})
-        # Texto 5.7 is the ONLY message in this path.
         return [text_msg(TEXTO_5_7)], session
 
     def _to_michel(self, session):
@@ -505,9 +516,9 @@ class Engine:
         return (now - prev).days >= 7
 
     def _handle_paused(self, session, text, interactive_id):
-        # Bot stays silent while Michel attends. Exception: a new
-        # "Pessoal" keeps the permanent exclusion; anything else is
-        # left for Michel (no automatic reply, no reminder).
+        # Bot stays silent while Michel attends (no automatic reply,
+        # no reminder). Reactivation after 7 days is handled in
+        # handle(); "excecao" never reactivates.
         return [], session
 
     # -- first message / idle -----------------------------------------

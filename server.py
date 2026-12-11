@@ -149,12 +149,13 @@ def handle_status_reply(session):
     """Silence for a Status reply. Pauses as "michel" (7-day return)
     unless an attendance is actively in progress — then the flow state
     is preserved untouched and only this message is ignored.
-    "pessoal"/"excecao" are never overwritten."""
+    "excecao" is never overwritten; a legacy "pessoal" pause becomes
+    the temporary "michel" pause (menu option removed 2026-12-11)."""
     now = datetime.now(timezone.utc).isoformat()
     session["last_message_at"] = now
     session["tags"] = sorted(set(session.get("tags", []))
                              | {"resposta-status"})
-    if session.get("paused") in ("pessoal", "excecao"):
+    if session.get("paused") == "excecao":
         return session
     if session.get("state") in ACTIVE_STATES and not session.get("paused"):
         return session
@@ -303,7 +304,7 @@ def process_inbound(payload):
                               {"id": eid, "type": echo.get("type")})
                     session = sessions.get(recipient) or new_session(recipient)
                     remember_message_id(session, eid)
-                    if session.get("paused") not in ("pessoal", "excecao"):
+                    if session.get("paused") != "excecao":
                         now = datetime.now(timezone.utc).isoformat()
                         session.update(state="paused", paused="michel",
                                        paused_at=now, last_message_at=now)
