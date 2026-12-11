@@ -357,6 +357,165 @@ def process_inbound(payload):
     return 200, {"processed": len(processed), "replies_sent": sent}
 
 
+# ---------------------------------------------------------------- public pages
+# Política de Privacidade (LGPD) e instruções de exclusão de dados,
+# servidas pelo próprio servidor para as URLs que a Meta exige no app
+# (política de privacidade e exclusão de dados). HTML simples, sem
+# dependências externas e sem cookies.
+
+_PAGE_CSS = (
+    "body{font-family:-apple-system,Segoe UI,Roboto,Arial,sans-serif;"
+    "margin:0;padding:24px 18px 48px;line-height:1.55;color:#1a1a1a;"
+    "background:#fff}main{max-width:720px;margin:0 auto}"
+    "h1{font-size:1.5rem;line-height:1.25}h2{font-size:1.1rem;margin-top:1.6em}"
+    "p,li{font-size:1rem}a{color:#004F5E}.vigencia{color:#555}"
+)
+
+
+def _page(title, body_html):
+    return (
+        "<!DOCTYPE html>\n<html lang=\"pt-BR\">\n<head>\n"
+        "<meta charset=\"utf-8\">\n"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+        f"<title>{title} — Nobre Corretora de Seguros</title>\n"
+        f"<style>{_PAGE_CSS}</style>\n</head>\n<body>\n<main>\n"
+        f"{body_html}\n</main>\n</body>\n</html>\n"
+    )
+
+
+PRIVACY_HTML = _page("Política de Privacidade", """
+<h1>Política de Privacidade</h1>
+<p class="vigencia">Atendimento pelo WhatsApp da Nobre Corretora de Seguros.
+Vigência: 11/12/2026.</p>
+
+<h2>1. Quem é o controlador dos seus dados</h2>
+<p>Nobre MZ Corretora de Seguros Ltda, CNPJ 24.072.201/0001-62
+(Nobre Corretora de Seguros), responsável pelo atendimento automatizado
+e humano realizado pelo WhatsApp oficial da corretora.</p>
+<p>Canal de contato para assuntos de privacidade e proteção de dados:
+e-mail <a href="mailto:Michel@nobrecorretoradeseguros.com.br">
+Michel@nobrecorretoradeseguros.com.br</a> ou WhatsApp
++55 11 97403-2908.</p>
+
+<h2>2. Quais dados coletamos</h2>
+<p>No atendimento pelo WhatsApp, coletamos os dados que você nos fornece
+e os gerados na conversa:</p>
+<ul>
+<li>nome e número de telefone/WhatsApp;</li>
+<li>e-mail, quando informado por você;</li>
+<li>o conteúdo das mensagens trocadas no atendimento;</li>
+<li>os dados necessários para cotação e contratação de seguro,
+conforme o ramo. Exemplos: no seguro náutico, nome do proprietário da
+embarcação, fabricante, modelo, ano, valor da embarcação e CEP de
+pernoite ou marina; no seguro de automóvel, CPF, data de nascimento,
+CEP de pernoite, placa e dados do veículo; nos demais ramos,
+informações sobre o bem ou risco a ser segurado e sobre o
+proponente/segurado.</li>
+</ul>
+
+<h2>3. Para que usamos os dados (finalidades)</h2>
+<ul>
+<li>responder dúvidas e prestar atendimento;</li>
+<li>elaborar cotações de seguro solicitadas por você;</li>
+<li>encaminhar propostas às seguradoras parceiras para cálculo,
+análise e eventual emissão da apólice;</li>
+<li>acompanhar a contratação, a vigência e a renovação do seguro;</li>
+<li>cumprir obrigações legais e regulatórias aplicáveis ao setor de
+seguros e à corretagem de seguros.</li>
+</ul>
+
+<h2>4. Bases legais (LGPD)</h2>
+<p>Tratamos os dados com fundamento, conforme o caso, na execução de
+contrato ou de procedimentos preliminares relacionados a contrato, a
+pedido do titular (por exemplo, a elaboração da cotação que você
+solicita), no legítimo interesse para o atendimento e na obrigação
+legal ou regulatória.</p>
+
+<h2>5. Com quem compartilhamos</h2>
+<ul>
+<li><strong>Seguradoras parceiras</strong>, para cálculo de prêmio,
+análise de risco, emissão e gestão da apólice;</li>
+<li><strong>Meta/WhatsApp</strong>, como plataforma de mensageria pela
+qual o atendimento acontece, sujeita também às políticas da própria
+plataforma;</li>
+<li><strong>Prestadores de tecnologia</strong> que hospedam e operam o
+atendimento automatizado, apenas na medida necessária para esse
+serviço.</li>
+</ul>
+<p>Não vendemos dados pessoais e não os utilizamos para publicidade de
+terceiros.</p>
+
+<h2>6. Por quanto tempo guardamos (retenção)</h2>
+<p>Guardamos os dados pelo tempo necessário ao atendimento, à cotação
+e à relação contratual de seguro, e pelos prazos exigidos pela
+legislação e pela regulação do setor. Encerrados esses prazos, os
+dados são eliminados ou anonimizados.</p>
+
+<h2>7. Seus direitos (LGPD, art. 18)</h2>
+<p>Você pode solicitar, a qualquer momento: confirmação da existência
+de tratamento; acesso aos dados; correção de dados incompletos,
+inexatos ou desatualizados; anonimização, bloqueio ou eliminação de
+dados desnecessários, excessivos ou tratados em desconformidade com a
+LGPD; portabilidade; informação sobre as entidades com as quais
+compartilhamos seus dados; e, quando o tratamento se basear em
+consentimento, a sua revogação.</p>
+<p>Para exercer qualquer direito, escreva para
+<a href="mailto:Michel@nobrecorretoradeseguros.com.br">
+Michel@nobrecorretoradeseguros.com.br</a> ou pelo WhatsApp
++55 11 97403-2908, identificando-se e indicando o pedido. Responderemos
+em até 15 dias. Instruções específicas para exclusão de dados estão em
+<a href="/exclusao-de-dados">/exclusao-de-dados</a>.</p>
+
+<h2>8. Segurança</h2>
+<p>Adotamos medidas técnicas e administrativas para proteger os dados
+pessoais contra acessos não autorizados e situações acidentais ou
+ilícitas de destruição, perda, alteração ou divulgação, com acesso
+restrito às pessoas que precisam dos dados para o atendimento.</p>
+
+<h2>9. Cookies</h2>
+<p>Esta página não utiliza cookies de rastreamento nem ferramentas de
+publicidade.</p>
+
+<h2>10. Atualizações desta política</h2>
+<p>Esta política pode ser atualizada para refletir mudanças no
+atendimento ou na legislação. A versão vigente é a publicada nesta
+página, com a data de vigência indicada no início.</p>
+""")
+
+DATA_DELETION_HTML = _page("Exclusão de Dados", """
+<h1>Exclusão de Dados</h1>
+<p class="vigencia">Atendimento pelo WhatsApp da Nobre Corretora de
+Seguros. Vigência: 11/12/2026.</p>
+
+<p>Você pode pedir a exclusão dos dados pessoais coletados no
+atendimento pelo WhatsApp da Nobre Corretora de Seguros
+(Nobre MZ Corretora de Seguros Ltda, CNPJ 24.072.201/0001-62).</p>
+
+<h2>Como pedir</h2>
+<ol>
+<li>Envie o pedido para
+<a href="mailto:Michel@nobrecorretoradeseguros.com.br">
+Michel@nobrecorretoradeseguros.com.br</a> ou pelo WhatsApp
++55 11 97403-2908;</li>
+<li>identifique-se com nome completo e o número de WhatsApp usado no
+atendimento, para localizarmos os seus dados;</li>
+<li>indique que o pedido é de exclusão de dados pessoais.</li>
+</ol>
+
+<h2>O que acontece depois</h2>
+<p>Confirmamos o recebimento e concluímos a exclusão em até 15 dias,
+comunicando você ao final. Dados que precisarmos manter por obrigação
+legal ou regulatória do setor de seguros (por exemplo, registros de
+apólices e propostas) serão mantidos apenas pelo prazo exigido e
+eliminados depois; nesse caso, informaremos quais dados foram mantidos
+e por quê.</p>
+
+<p>Para outros direitos previstos na LGPD (acesso, correção,
+portabilidade etc.), veja a
+<a href="/privacidade">Política de Privacidade</a>.</p>
+""")
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # keep stdout clean
         sys.stderr.write("[http] " + fmt % args + "\n")
@@ -369,9 +528,21 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _html(self, code, html):
+        data = html.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_GET(self):
         from urllib.parse import urlparse, parse_qs
         parsed = urlparse(self.path)
+        if parsed.path == "/privacidade":
+            return self._html(200, PRIVACY_HTML)
+        if parsed.path == "/exclusao-de-dados":
+            return self._html(200, DATA_DELETION_HTML)
         if parsed.path == "/health":
             return self._json(200, {
                 "status": "ok",
