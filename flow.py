@@ -400,7 +400,7 @@ class Engine:
                       # is next, since nome is personal data.
                       return self._ask_nautico_next(session)
 
-      if step == "fabricante":
+        if step == "fabricante":
             if interactive_id == "fab_seadoo":
                 d["fabricante"] = "Sea-Doo"
             elif interactive_id == "fab_yamaha":
