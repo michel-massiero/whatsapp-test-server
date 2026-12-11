@@ -78,36 +78,51 @@ TEXTO_9N_TEMPLATE = (
 )
 
 # --- Auto ---
+# Perfil mínimo (treinamento 2026-12-11: Tokio/Allianz/Mapfre/Suhai e
+# grupo Porto): nome, CPF, nascimento, estado civil, CEP de pernoite,
+# placa primeiro (o portal puxa o carro automático), zero km + UF da
+# nota fiscal, uso, garagem fechada, condutores residentes 18-25 e
+# seguro atual. Nada de perfil longo (profissão, km/mês, distância...).
 TEXTO_3A = (
     "Perfeito, seguro auto. 🚗\n\n"
     "Vou te pedir os dados do condutor principal e do carro, um de cada vez. "
     "No final você confere tudo antes de eu enviar para cotação."
 )
 TEXTO_3A_1 = (
-    "1 — Qual é o seu nome completo?\n\n"
+    "Qual é o seu nome completo?\n\n"
     "Na sequência vou precisar do seu CPF — ele é obrigatório para as "
     "seguradoras calcularem o preço. Ele é usado só para esta cotação."
 )
 TEXTO_3A_2 = (
-    "2 — Qual é o seu CPF?\n\n"
+    "Qual é o seu CPF?\n\n"
     "Escreva só os números. Ex.: 00000000000."
 )
 TEXTO_3A_3 = (
-    "3 — Qual é a sua data de nascimento?\n\n"
+    "Qual é a sua data de nascimento?\n\n"
     "Ex.: 15/08/1985."
 )
+TEXTO_3A_ESTADO_CIVIL = "Qual é o seu estado civil?"
 TEXTO_3A_4 = (
-    "4 — Qual é o CEP onde o carro pernoita (fica à noite)?\n\n"
+    "Qual é o CEP onde o carro pernoita (fica à noite)?\n\n"
     "Escreva só os números. Ex.: 00000000."
 )
 TEXTO_3A_5 = (
-    "5 — Qual é a placa do carro?\n\n"
-    "Se ainda não tiver placa (carro zero ou em compra), escreva SEM PLACA "
-    "que eu te peço marca, modelo e ano."
+    "Qual é a placa do carro?\n\n"
+    "Com a placa eu já puxo os dados do carro automaticamente nas "
+    "seguradoras. Se ainda não tiver placa (carro zero km ou em compra), "
+    "escreva SEM PLACA que eu te peço marca, modelo e ano."
 )
-TEXTO_3A_6 = "6 — Como você usa o carro na maior parte do tempo?"
+TEXTO_3A_ZERO_KM = "O carro é zero km?"
+TEXTO_3A_UF_NF = (
+    "Qual é o estado (UF) da nota fiscal do carro?\n\n"
+    "Ex.: SP, RJ, MG."
+)
+TEXTO_3A_6 = "Como você usa o carro na maior parte do tempo?"
 TEXTO_3A_7 = (
-    "7 — O carro fica em garagem fechada à noite? E você já tem seguro auto hoje?"
+    "O carro fica em garagem fechada à noite? E você já tem seguro auto hoje?"
+)
+TEXTO_3A_COND_18_25 = (
+    "Mora com você alguém de 18 a 25 anos que possa dirigir o carro?"
 )
 
 # --- Outros ramos ---
@@ -198,6 +213,103 @@ TEXTO_4_7 = (
     "mesmo, nesta conversa. Você não precisa repetir nada."
 )
 TEXTO_4_8 = "Isso respondeu à sua dúvida?"
+
+# --- Dúvidas náutico / Essor (validadas pelo Michel, 2026-12-11) ---
+# No jeito de falar do Michel na apresentação da cotação. Sinistro
+# sempre encaminha para o Michel; o telefone 0800 da Essor NÃO funciona
+# e nunca deve ser passado ao cliente.
+TEXTO_FAQ_NAUTICO_APRESENTACAO = (
+    "Hoje em dia só existe uma seguradora no mercado que faz seguro de "
+    "jetski, tá bom? Que é a Essor.\n\n"
+    "A cobertura básica já cobre roubo, furto qualificado, incêndio e "
+    "naufrágio: é a cobertura total do seu jetski dentro de águas "
+    "nacionais. Seja mar, rio, represa, onde você estiver navegando tem "
+    "cobertura.\n\n"
+    "Fora isso tem a cobertura de colisão, que é praticamente igual à de "
+    "carro: você bate, furou o casco, ficou R$ 40 mil pra arrumar, você "
+    "paga a franquia e a companhia paga o restante.\n\n"
+    "E na cotação que a gente monta entram também duas coberturas "
+    "adicionais: a responsabilidade civil, que é a cobertura de "
+    "terceiros, caso você cause algum dano a outra embarcação ou num "
+    "píer; e o transporte terrestre, que cobre o jetski fora da água em "
+    "qualquer lugar.\n\n"
+    "Esse é o seguro mais completo de jetski. 🚤"
+)
+TEXTO_FAQ_NAUTICO_TRANSPORTE = (
+    "A cobertura de transporte terrestre cobre o seu jetski quando ele "
+    "estiver fora da água em qualquer lugar, tá bom?\n\n"
+    "Por exemplo: você foi viajar de carro e roubaram o carro junto com "
+    "o jet, tem cobertura. Estava descendo a serra e o jetski soltou da "
+    "carretinha, tem cobertura. Foi viajar pra Avaré, entraram na casa "
+    "do seu amigo e roubaram o jetski, também tem cobertura.\n\n"
+    "Sem essa cobertura, fora da água o seguro só cobre no endereço de "
+    "pernoite que foi informado na cotação. Ela já entra na cotação que "
+    "a gente monta pra você."
+)
+TEXTO_FAQ_NAUTICO_FURTO_SIMPLES = (
+    "Boa pergunta, porque aqui tem um detalhe importante: o seguro cobre "
+    "roubo e furto qualificado, que é o furto que deixa vestígios, como "
+    "um arrombamento. Furto simples não cobre.\n\n"
+    "Um exemplo: você alugou uma casa com pé na represa, ficou com "
+    "preguiça de subir o jet à noite e deixou ele na água, só amarrado "
+    "no píer. No outro dia voltou e ele não estava lá. Isso é furto "
+    "simples, sem vestígio nenhum, e não tem cobertura.\n\n"
+    "Então a dica é: à noite, sobe o jet da água ou guarda num local "
+    "fechado, tá bom?"
+)
+TEXTO_FAQ_NAUTICO_ASSISTENCIA = (
+    "Essa é a única cobertura que o seguro de jetski não tem: assistência "
+    "24 horas não existe pra jetski, tá bom? Não tem guincho nem reboque "
+    "como no seguro de carro.\n\n"
+    "Se acontecer alguma coisa, você fala direto com a gente aqui mesmo, "
+    "neste WhatsApp, que o Michel te orienta no que fazer."
+)
+TEXTO_FAQ_NAUTICO_PERNOITE = (
+    "O endereço de pernoite que você informa na cotação já fica coberto "
+    "na cobertura básica, mesmo sem a cobertura de transporte "
+    "terrestre.\n\n"
+    "Ou seja: informou que o jet dorme na sua casa e roubaram na sua "
+    "casa, tem cobertura. Informou que dorme numa marina e entraram lá "
+    "e roubaram, também tem cobertura.\n\n"
+    "O transporte terrestre é o que amplia isso pra qualquer lugar fora "
+    "da água, fora do endereço de pernoite."
+)
+TEXTO_FAQ_NAUTICO_COMPETICAO = (
+    "Não cobre, tá bom? Competição de jetski nunca tem cobertura, e jet "
+    "de locação ou de trabalho também não.\n\n"
+    "O seguro de jetski é só pra uso de esporte e recreio."
+)
+TEXTO_FAQ_NAUTICO_BOLETO = (
+    "O mesmo boleto pode ser pago até 10 dias depois do vencimento, sem "
+    "precisar emitir outro.\n\n"
+    "Passou dos 10 dias, aí tem que solicitar um boleto novo — atualmente "
+    "a Essor está aceitando o pagamento até 15 dias de atraso.\n\n"
+    "Se o seu já passou disso, me avisa aqui que a gente vê o seu caso "
+    "com o Michel."
+)
+TEXTO_FAQ_NAUTICO_VISTORIA = (
+    "A vistoria é obrigatória pra fechar o seguro, com uma exceção: "
+    "jetski zero km com a nota fiscal no valor correto do jet dispensa a "
+    "vistoria. Se a nota sair com valor diferente, a famosa nota baixa, "
+    "aí precisa de vistoria.\n\n"
+    "Ela é feita por uma empresa homologada da Essor, a gente trabalha "
+    "com a Tech Survey: a gente agenda, eles ligam pra você pra marcar o "
+    "dia e o local, e o laudo sai em até 1 dia útil depois da vistoria.\n\n"
+    "E o laudo vale por 2 anos, então serve pro primeiro ano e pra "
+    "renovação, sem pagar vistoria de novo."
+)
+TEXTO_FAQ_NAUTICO_VISTORIA_PRECO = (
+    "\n\nSobre o valor: em São Paulo a vistoria custa R$ 275. Em outras "
+    "cidades a gente confirma o valor antes de agendar, tá bom?"
+)
+TEXTO_FAQ_NAUTICO_SINISTRO = (
+    "Sinto muito pelo ocorrido. Sinistro a gente trata direto com o "
+    "Michel, pra não perder nenhum prazo e não te passar nenhuma "
+    "informação errada.\n\n"
+    "Já passei sua conversa pra ele aqui mesmo, neste WhatsApp. Se "
+    "puder, já deixa escrito o que aconteceu, quando e onde, que ele "
+    "continua daqui com você."
+)
 
 # --- Já sou cliente / encaminhamento / encerramento ---
 TEXTO_5 = "Certo. O que você precisa?"
@@ -400,7 +512,14 @@ JA_SOU_LIST = [
 ]
 DUVIDA_LIST = [
     ("duvida_como_funciona", "Como funciona a cotação"),
+    ("duvida_nautico", "Jetski: o que cobre"),
     ("duvida_documentos", "Documentos necessários"),
     ("duvida_pagamento", "Pagamento e parcelamento"),
     ("duvida_outra", "Outra dúvida"),
+]
+ESTADO_CIVIL_LIST = [
+    ("ec_casado", "Casado / União estável"),
+    ("ec_solteiro", "Solteiro(a)"),
+    ("ec_divorciado", "Divorciado / Separado"),
+    ("ec_viuvo", "Viúvo(a)"),
 ]

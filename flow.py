@@ -34,14 +34,20 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from texts import (
-    MAIN_LIST, RAMO_LIST, JA_SOU_LIST, DUVIDA_LIST,
+    MAIN_LIST, RAMO_LIST, JA_SOU_LIST, DUVIDA_LIST, ESTADO_CIVIL_LIST,
     TEXTO_0, TEXTO_0_1, TEXTO_0_2, TEXTO_1, TEXTO_2,
     TEXTO_3N, TEXTO_3N_1, TEXTO_3N_2, TEXTO_3N_2_OUTRO, TEXTO_3N_3,
     TEXTO_3N_4, TEXTO_3N_5, TEXTO_3N_6, TEXTO_9N_TEMPLATE, TEXTO_INDICACAO,
     TEXTO_3A, TEXTO_3A_1, TEXTO_3A_2, TEXTO_3A_3, TEXTO_3A_4, TEXTO_3A_5,
-    TEXTO_3A_6, TEXTO_3A_7,
+    TEXTO_3A_6, TEXTO_3A_7, TEXTO_3A_ESTADO_CIVIL, TEXTO_3A_ZERO_KM,
+    TEXTO_3A_UF_NF, TEXTO_3A_COND_18_25,
     TEXTO_3R, TEXTO_3S, TEXTO_3V, TEXTO_3E, TEXTO_3O,
     TEXTO_4, TEXTO_4_1, TEXTO_4_2, TEXTO_4_3, TEXTO_4_6, TEXTO_4_7, TEXTO_4_8,
+    TEXTO_FAQ_NAUTICO_APRESENTACAO, TEXTO_FAQ_NAUTICO_TRANSPORTE,
+    TEXTO_FAQ_NAUTICO_FURTO_SIMPLES, TEXTO_FAQ_NAUTICO_ASSISTENCIA,
+    TEXTO_FAQ_NAUTICO_PERNOITE, TEXTO_FAQ_NAUTICO_COMPETICAO,
+    TEXTO_FAQ_NAUTICO_BOLETO, TEXTO_FAQ_NAUTICO_VISTORIA,
+    TEXTO_FAQ_NAUTICO_VISTORIA_PRECO, TEXTO_FAQ_NAUTICO_SINISTRO,
     TEXTO_5, TEXTO_5_1, TEXTO_5_2, TEXTO_5_3, TEXTO_5_4, TEXTO_5_5,
     TEXTO_5_6_TEMPLATE, TEXTO_5_7,
     TEXTO_9_TEMPLATE, TEXTO_10, TEXTO_10F, TEXTO_10_1, TEXTO_11,
@@ -585,20 +591,29 @@ class Engine:
         step = session.get("step")
         d = session["data"]
         raw = (text or "").strip()
-        steps = ["nome", "cpf", "nascimento", "cep", "placa", "uso",
-                 "garagem", "seguro_atual"]
+        # Perfil mínimo (2026-12-11): estado civil e condutores 18-25
+        # entraram; placa primeiro; zero km + UF da nota fiscal depois
+        # da identificação do carro.
+        steps = ["nome", "cpf", "nascimento", "estado_civil", "cep",
+                 "placa", "zero_km", "uso", "garagem", "condutores_18_25",
+                 "seguro_atual"]
         questions = {"nome": TEXTO_3A_1, "cpf": TEXTO_3A_2,
-                     "nascimento": TEXTO_3A_3, "cep": TEXTO_3A_4,
-                     "placa": TEXTO_3A_5, "uso": TEXTO_3A_6,
-                     "garagem": TEXTO_3A_7, "seguro_atual": TEXTO_3A_7}
+                     "nascimento": TEXTO_3A_3,
+                     "estado_civil": TEXTO_3A_ESTADO_CIVIL,
+                     "cep": TEXTO_3A_4,
+                     "placa": TEXTO_3A_5, "zero_km": TEXTO_3A_ZERO_KM,
+                     "uf_nf": TEXTO_3A_UF_NF, "uso": TEXTO_3A_6,
+                     "garagem": TEXTO_3A_7,
+                     "condutores_18_25": TEXTO_3A_COND_18_25,
+                     "seguro_atual": TEXTO_3A_7}
 
         if interactive_id == "vou_enviar_agora":
             # "Vou enviar agora" means the client is ABOUT to type the
             # datum. It is not the datum itself: re-ask the current
             # question and wait for free text.
-            q = questions.get(step)
-            if q:
-                return [text_msg(q)], session
+            if step in questions or step in ("marca", "modelo_carro",
+                                             "ano_carro"):
+                return self._ask_auto_step(session, step), session
             return [text_msg("Pode me passar agora?")], session
 
         if not interactive_id and _is_greeting_text(norm(raw)):
@@ -634,6 +649,12 @@ class Engine:
                 d["nascimento"] = raw
             else:
                 return self._not_understood(session, TEXTO_3A_3)
+        elif step == "estado_civil":
+            val = _parse_estado_civil(interactive_id, raw)
+            if val:
+                d["estado_civil"] = val
+            else:
+                return self._not_understood(session, TEXTO_3A_ESTADO_CIVIL)
         elif step == "cep":
             digits = re.sub(r"[^\d]", "", raw or "")
             if len(digits) == 8:
@@ -661,19 +682,38 @@ class Engine:
                     return back, session
                 nxt = {"marca": "modelo_carro",
                        "modelo_carro": "ano_carro",
-                       "ano_carro": "uso"}[step]
+                       "ano_carro": "zero_km"}[step]
                 session["step"] = nxt
-                if nxt == "uso":
-                    return [buttons_msg(TEXTO_3A_6, [
-                        ("uso_particular", "Particular"),
-                        ("uso_trabalho", "Trabalho"),
-                        ("uso_app", "Aplicativo / Entrega"),
-                    ])], session
-                prompts = {"modelo_carro": "Qual é o modelo completo do carro?",
-                           "ano_carro": "Qual é o ano / modelo do carro?"}
-                return [text_msg(prompts[nxt])], session
+                return self._ask_auto_step(session, nxt), session
             return self._missing(session, "marca, modelo e ano do carro",
                                  "Ex.: Toyota Corolla 2022")
+        elif step == "zero_km":
+            val = _parse_sim_nao(interactive_id, raw, "zero")
+            if val is None:
+                return self._not_understood(session, TEXTO_3A_ZERO_KM)
+            d["zero_km"] = val
+            session["errors"] = 0
+            if val == "Sim":
+                # Zero km: o Teleport exige a UF da nota fiscal.
+                session["step"] = "uf_nf"
+                return [text_msg(TEXTO_3A_UF_NF)], session
+            d.pop("uf_nf", None)
+            back = self._maybe_back_to_summary(session)
+            if back:
+                return back, session
+            session["step"] = "uso"
+            return self._ask_auto_step(session, "uso"), session
+        elif step == "uf_nf":
+            uf = (raw or "").strip().upper()
+            if uf in _UFS:
+                d["uf_nf"] = uf
+                session["errors"] = 0
+                back = self._maybe_back_to_summary(session)
+                if back:
+                    return back, session
+                session["step"] = "uso"
+                return self._ask_auto_step(session, "uso"), session
+            return self._not_understood(session, TEXTO_3A_UF_NF)
         elif step == "uso":
             mapping = {"uso_particular": "Particular",
                        "uso_trabalho": "Trabalho",
@@ -695,11 +735,14 @@ class Engine:
                 back = self._maybe_back_to_summary(session)
                 if back:
                     return back, session
-                session["step"] = "seguro_atual"
-                return [buttons_msg("Você já tem seguro auto hoje?", [
-                    ("seg_renovacao", "Sim, renovação"),
-                    ("seg_novo", "Não, seguro novo")])], session
+                session["step"] = "condutores_18_25"
+                return self._ask_auto_step(session, "condutores_18_25"), session
             return self._not_understood(session, TEXTO_3A_7)
+        elif step == "condutores_18_25":
+            val = _parse_sim_nao(interactive_id, raw, "cond1825")
+            if val is None:
+                return self._not_understood(session, TEXTO_3A_COND_18_25)
+            d["condutores_18_25"] = val
         elif step == "seguro_atual":
             if interactive_id == "seg_renovacao":
                 d["seguro_atual"] = "Renovação"
@@ -723,14 +766,7 @@ class Engine:
         if back:
             return back, session
         session["step"] = nxt
-        if nxt == "uso":
-            return [buttons_msg(TEXTO_3A_6, [
-                ("uso_particular", "Particular"),
-                ("uso_trabalho", "Trabalho"),
-                ("uso_app", "Aplicativo / Entrega")])], session
-        if nxt in ("garagem", "seguro_atual"):
-            return [text_msg(questions[nxt])], session
-        return [text_msg(questions[nxt])], session
+        return self._ask_auto_step(session, nxt), session
 
     def _collect_other(self, session, text, interactive_id):
         branch = session.get("branch")
@@ -769,13 +805,19 @@ class Engine:
             linhas = "\n".join(
                 f"• {k}: {v}" for k, v in [
                     ("Nome", d.get("nome")), ("CPF", d.get("cpf")),
-                    ("Nascimento", d.get("nascimento")), ("CEP", d.get("cep")),
+                    ("Nascimento", d.get("nascimento")),
+                    ("Estado civil", d.get("estado_civil")),
+                    ("CEP", d.get("cep")),
                     ("Placa", d.get("placa")),
                     ("Marca", d.get("marca")),
                     ("Modelo", d.get("modelo_carro")),
                     ("Ano", d.get("ano_carro")),
+                    ("Zero km", d.get("zero_km")),
+                    ("UF da nota fiscal", d.get("uf_nf")),
                     ("Uso", d.get("uso")),
                     ("Garagem", d.get("garagem")),
+                    ("Condutores 18 a 25 em casa",
+                     d.get("condutores_18_25")),
                     ("Seguro atual", d.get("seguro_atual")),
                 ] if v)
         else:
@@ -851,10 +893,22 @@ class Engine:
             intro = {"residencial": TEXTO_3R, "saude": TEXTO_3S,
                      "vida": TEXTO_3V, "empresarial": TEXTO_3E}[branch]
             return [text_msg(intro)], session
-        # Find which field the client wants to correct.
+        # Find which field the client wants to correct. Aliases cover
+        # how clients actually name the datum ("estado civil", "zero
+        # km", "condutores") versus the internal key.
+        aliases = {
+            "estado_civil": ("estado civil", "casado", "solteiro"),
+            "condutores_18_25": ("condutores", "18 a 25", "18-25",
+                                 "jovem", "filho"),
+            "zero_km": ("zero km", "zero", "0 km"),
+            "uf_nf": ("uf", "nota fiscal", "estado da nota"),
+            "seguro_atual": ("seguro atual", "renovacao"),
+            "modelo_carro": ("modelo",),
+            "ano_carro": ("ano",),
+        }
         for key in list(d.keys()):
-            if raw and (key in raw or norm(key) in raw
-                        or raw in norm(key)):
+            names = (key, norm(key).replace("_", " ")) + aliases.get(key, ())
+            if raw and any(n and (n in raw or raw in n) for n in names):
                 d.pop(key, None)
                 session.update(state="collecting")
                 if branch == "nautico":
@@ -873,7 +927,16 @@ class Engine:
             "corrigir.")], session
 
     def _ask_auto_step(self, session, step):
-        """Ask one Auto datum (used when correcting a single field)."""
+        """Ask one Auto datum (next question or single-field correction)."""
+        if step == "estado_civil":
+            return [list_msg(TEXTO_3A_ESTADO_CIVIL, "Escolher",
+                             ESTADO_CIVIL_LIST)]
+        if step == "zero_km":
+            return [buttons_msg(TEXTO_3A_ZERO_KM, [
+                ("zero_sim", "Sim, zero km"), ("zero_nao", "Não")])]
+        if step == "condutores_18_25":
+            return [buttons_msg(TEXTO_3A_COND_18_25, [
+                ("cond1825_sim", "Sim"), ("cond1825_nao", "Não")])]
         if step == "uso":
             return [buttons_msg(TEXTO_3A_6, [
                 ("uso_particular", "Particular"),
@@ -890,7 +953,7 @@ class Engine:
                 ("seg_novo", "Não, seguro novo")])]
         prompts = {"nome": TEXTO_3A_1, "cpf": TEXTO_3A_2,
                    "nascimento": TEXTO_3A_3, "cep": TEXTO_3A_4,
-                   "placa": TEXTO_3A_5,
+                   "placa": TEXTO_3A_5, "uf_nf": TEXTO_3A_UF_NF,
                    "marca": "Qual é a marca do carro?",
                    "modelo_carro": "Qual é o modelo completo do carro?",
                    "ano_carro": "Qual é o ano / modelo do carro?"}
@@ -910,19 +973,23 @@ class Engine:
         return None
 
     # -- dúvidas --------------------------------------------------------
+    def _faq_answer(self, session, answer):
+        session.update(state="duvida_resolveu")
+        return [text_msg(answer),
+                buttons_msg(TEXTO_4_8, [
+                    ("resolveu_sim", "Sim, obrigado"),
+                    ("falar_michel", "Falar com o Michel"),
+                    ("quero_cotacao", "Quero uma cotação")])], session
+
     def _handle_duvida_menu(self, session, text, interactive_id):
         mapping = {
             "duvida_como_funciona": TEXTO_4_1,
+            "duvida_nautico": TEXTO_FAQ_NAUTICO_APRESENTACAO,
             "duvida_documentos": TEXTO_4_2,
             "duvida_pagamento": TEXTO_4_3,
         }
         if interactive_id in mapping:
-            session.update(state="duvida_resolveu")
-            return [text_msg(mapping[interactive_id]),
-                    buttons_msg(TEXTO_4_8, [
-                        ("resolveu_sim", "Sim, obrigado"),
-                        ("falar_michel", "Falar com o Michel"),
-                        ("quero_cotacao", "Quero uma cotação")])], session
+            return self._faq_answer(session, mapping[interactive_id])
         if interactive_id == "duvida_outra":
             session.update(state="duvida_free")
             return [text_msg(TEXTO_4_6)], session
@@ -946,11 +1013,25 @@ class Engine:
         return [list_msg(TEXTO_4, "Ver dúvidas", DUVIDA_LIST)], session
 
     def _handle_duvida_free(self, session, text, interactive_id):
-        # The robot only answers the FAQ texts. A specific case goes to
-        # Michel (Texto 4.7) — never invent an answer.
+        # FAQ náutico/Essor validado pelo Michel (2026-12-11) responde
+        # na hora, no jeito dele. Dúvida específica fora do FAQ vai
+        # para o Michel (Texto 4.7) — nunca inventar resposta.
         raw = (text or "").strip()
         if not raw:
             return [text_msg(TEXTO_4_6)], session
+        faq = _faq_nautico(norm(raw))
+        if faq == "sinistro":
+            # Sinistro: sempre o Michel, e nunca o 0800 da Essor
+            # (não funciona).
+            session.update(state="paused", paused="michel",
+                           paused_at=session["last_message_at"])
+            session["tags"] = sorted(set(session.get("tags", []))
+                                     | {"assistencia-sinistro",
+                                        "encaminhado-michel"})
+            session["data"]["duvida"] = raw
+            return [text_msg(TEXTO_FAQ_NAUTICO_SINISTRO)], session
+        if faq:
+            return self._faq_answer(session, faq)
         session.update(state="paused", paused="michel",
                        paused_at=session["last_message_at"])
         session["tags"] = sorted(set(session.get("tags", []))
@@ -1088,12 +1169,60 @@ def _auto_complete(d):
     """All Auto fields needed for a summary (doc: 'Placa ou
     marca/modelo/ano'). Used after a correction: once the re-asked datum
     is answered and the quote is complete again, show the summary."""
-    base = all(d.get(k) for k in ("nome", "cpf", "nascimento", "cep",
-                                  "uso", "garagem", "seguro_atual"))
+    base = all(d.get(k) for k in ("nome", "cpf", "nascimento",
+                                  "estado_civil", "cep", "zero_km",
+                                  "uso", "garagem", "condutores_18_25",
+                                  "seguro_atual"))
+    if d.get("zero_km") == "Sim" and not d.get("uf_nf"):
+        return False
     placa = d.get("placa")
     car = (placa and placa != "SEM PLACA") or all(
         d.get(k) for k in ("marca", "modelo_carro", "ano_carro"))
     return bool(base and car)
+
+
+_UFS = {
+    "AC", "AL", "AP", "AM", "BA", "CE", "DF", "ES", "GO", "MA", "MT",
+    "MS", "MG", "PA", "PB", "PR", "PE", "PI", "RJ", "RN", "RS", "RO",
+    "RR", "SC", "SP", "SE", "TO",
+}
+
+
+def _parse_estado_civil(interactive_id, raw):
+    """Estado civil do condutor principal (perfil mínimo: Tokio,
+    Allianz, Mapfre, Suhai e grupo Porto pedem). Button/list id or
+    typed text -> canonical value, else None."""
+    mapping = {"ec_casado": "Casado / União estável",
+               "ec_solteiro": "Solteiro(a)",
+               "ec_divorciado": "Divorciado(a) / Separado(a)",
+               "ec_viuvo": "Viúvo(a)"}
+    if interactive_id in mapping:
+        return mapping[interactive_id]
+    t = norm(raw or "")
+    if "casad" in t or "uniao" in t:
+        return mapping["ec_casado"]
+    if "solteir" in t:
+        return mapping["ec_solteiro"]
+    if "divorciad" in t or "separad" in t:
+        return mapping["ec_divorciado"]
+    if "viuv" in t:
+        return mapping["ec_viuvo"]
+    return None
+
+
+def _parse_sim_nao(interactive_id, raw, prefix):
+    """Sim/Não from a button id ('<prefix>_sim'/'<prefix>_nao') or
+    typed text. Returns 'Sim', 'Não' or None."""
+    if interactive_id == f"{prefix}_sim":
+        return "Sim"
+    if interactive_id == f"{prefix}_nao":
+        return "Não"
+    t = norm(raw or "")
+    if t in ("sim", "s", "yes") or t.startswith("sim"):
+        return "Sim"
+    if t in ("nao", "n", "no") or t.startswith("nao"):
+        return "Não"
+    return None
 
 
 def _valid_cpf(digits):
@@ -1300,3 +1429,55 @@ def _extract_nautico(text):
         model = re.sub(r"(GTX|GTI|RXP-X|RXPX)", r"\1 ", model).strip()
         d["modelo"] = model
     return d
+
+
+def _faq_nautico(t):
+    """Dúvida náutica/Essor validada pelo Michel (2026-12-11) -> texto
+    da resposta, "sinistro" (encaminhar ao Michel) ou None (fora do
+    FAQ: encaminhar sem inventar). `t` já normalizado (sem acentos).
+
+    Exige contexto náutico nos temas que também existem no auto
+    (boleto, vistoria, assistência) para não responder errado a uma
+    dúvida de carro.
+    """
+    nautico = any(k in t for k in (
+        "jetski", "jet ski", "jet-ski", "nautico", "essor",
+        "embarcacao", "sea-doo", "seadoo", "lancha"))
+    # Sinistro já acontecido: sempre o Michel, nunca o 0800 da Essor.
+    if nautico and any(k in t for k in (
+            "sinistro", "bati", "acidente", "roubaram", "furtaram",
+            "afundou", "naufragou", "quebrou o casco", "furou o casco")):
+        return "sinistro"
+    if "transporte terrestre" in t or (
+            nautico and "carretinha" in t and "cobre" in t):
+        return TEXTO_FAQ_NAUTICO_TRANSPORTE
+    if "furto simples" in t or (nautico and "furto" in t) or (
+            "amarrado" in t and ("pier" in t or "agua" in t)):
+        return TEXTO_FAQ_NAUTICO_FURTO_SIMPLES
+    if nautico and any(k in t for k in (
+            "assistencia", "guincho", "reboque", "24 horas", "24h")):
+        return TEXTO_FAQ_NAUTICO_ASSISTENCIA
+    if nautico and any(k in t for k in (
+            "competicao", "corrida", "locacao", "aluguel", "alugar",
+            "trabalho")):
+        return TEXTO_FAQ_NAUTICO_COMPETICAO
+    if nautico and "boleto" in t and any(k in t for k in (
+            "atras", "venc", "depois", "prazo")):
+        return TEXTO_FAQ_NAUTICO_BOLETO
+    if nautico and "vistoria" in t:
+        answer = TEXTO_FAQ_NAUTICO_VISTORIA
+        # Preço só quando o cliente pergunta (Michel, 2026-12-11).
+        if any(k in t for k in ("quanto", "preco", "valor", "custa")):
+            answer += TEXTO_FAQ_NAUTICO_VISTORIA_PRECO
+        return answer
+    if nautico and any(k in t for k in (
+            "pernoite", "guardado", "guarda", "dorme", "marina",
+            "em casa")) and any(k in t for k in (
+            "cobre", "cobertura", "roub", "seguro")):
+        return TEXTO_FAQ_NAUTICO_PERNOITE
+    if nautico and any(k in t for k in (
+            "cobre", "cobertura", "coberturas", "o que tem",
+            "responsabilidade civil", "terceiros", "colisao",
+            "franquia")):
+        return TEXTO_FAQ_NAUTICO_APRESENTACAO
+    return None
