@@ -526,7 +526,7 @@ class Engine:
                                      "Ex.: Maria Silva Santos")
         elif step == "cpf":
             digits = re.sub(r"[^\d]", "", raw or "")
-            if len(digits) == 11:
+            if len(digits) == 11 and _valid_cpf(digits):
                 d["cpf"] = digits
             else:
                 return self._not_understood(
@@ -545,6 +545,9 @@ class Engine:
         elif step == "placa":
             if norm(raw) == "sem placa":
                 d["placa"] = "SEM PLACA"
+                back = self._maybe_back_to_summary(session)
+                if back:
+                    return back, session
                 session["step"] = "marca"
                 return [text_msg("Qual é a marca do carro?")], session
             if re.fullmatch(r"[A-Za-z]{3}\d{4}|[A-Za-z]{3}\d[A-Za-z]\d{2}",
@@ -555,6 +558,9 @@ class Engine:
         elif step in ("marca", "modelo_carro", "ano_carro"):
             if raw:
                 d[step] = raw
+                back = self._maybe_back_to_summary(session)
+                if back:
+                    return back, session
                 nxt = {"marca": "modelo_carro",
                        "modelo_carro": "ano_carro",
                        "ano_carro": "uso"}[step]
@@ -577,6 +583,9 @@ class Engine:
             val = mapping.get(interactive_id) or raw
             if val:
                 d["uso"] = val
+                back = self._maybe_back_to_summary(session)
+                if back:
+                    return back, session
                 session["step"] = "garagem"
                 return [buttons_msg(
                     "O carro fica em garagem fechada à noite?", [
@@ -585,6 +594,9 @@ class Engine:
         elif step == "garagem":
             if interactive_id in ("garagem_sim", "garagem_nao") or norm(raw) in ("sim", "nao"):
                 d["garagem"] = "Sim" if interactive_id == "garagem_sim" or norm(raw) == "sim" else "Não"
+                back = self._maybe_back_to_summary(session)
+                if back:
+                    return back, session
                 session["step"] = "seguro_atual"
                 return [buttons_msg("Você já tem seguro auto hoje?", [
                     ("seg_renovacao", "Sim, renovação"),
@@ -609,6 +621,9 @@ class Engine:
         session["errors"] = 0
         if nxt is None:
             return self._summary(session)
+        back = self._maybe_back_to_summary(session)
+        if back:
+            return back, session
         session["step"] = nxt
         if nxt == "uso":
             return [buttons_msg(TEXTO_3A_6, [
@@ -643,6 +658,7 @@ class Engine:
 
     # -- summary / confirmation ---------------------------------------
     def _summary(self, session):
+        session.pop("correcting", None)
         branch = session.get("branch")
         d = session["data"]
         if branch == "nautico":
@@ -656,7 +672,11 @@ class Engine:
                 f"• {k}: {v}" for k, v in [
                     ("Nome", d.get("nome")), ("CPF", d.get("cpf")),
                     ("Nascimento", d.get("nascimento")), ("CEP", d.get("cep")),
-                    ("Placa", d.get("placa")), ("Uso", d.get("uso")),
+                    ("Placa", d.get("placa")),
+                    ("Marca", d.get("marca")),
+                    ("Modelo", d.get("modelo_carro")),
+                    ("Ano", d.get("ano_carro")),
+                    ("Uso", d.get("uso")),
                     ("Garagem", d.get("garagem")),
                     ("Seguro atual", d.get("seguro_atual")),
                 ] if v)
@@ -723,17 +743,73 @@ class Engine:
     def _handle_correction(self, session, text, interactive_id):
         raw = norm(text or "")
         d = session["data"]
+        branch = session.get("branch")
+        # Other branches collect a single free-text answer: any correction
+        # re-asks the whole checklist (the "datum" is the whole answer).
+        if branch in ("residencial", "saude", "vida", "empresarial"):
+            d.pop("resposta", None)
+            d.pop("campos", None)
+            session.update(state="collecting", step="dados")
+            intro = {"residencial": TEXTO_3R, "saude": TEXTO_3S,
+                     "vida": TEXTO_3V, "empresarial": TEXTO_3E}[branch]
+            return [text_msg(intro)], session
         # Find which field the client wants to correct.
         for key in list(d.keys()):
-            if key in raw or norm(key) in raw:
+            if raw and (key in raw or norm(key) in raw
+                        or raw in norm(key)):
                 d.pop(key, None)
                 session.update(state="collecting")
-                if session.get("branch") == "nautico":
+                if branch == "nautico":
                     return self._ask_nautico_next(session)
+                if branch == "auto":
+                    # Re-ask ONLY that datum; once it is answered and the
+                    # quote is complete again, _collect_auto returns to
+                    # the updated summary (doc: "pedir só aquele de novo
+                    # e mostrar o resumo atualizado").
+                    session["correcting"] = True
+                    session["step"] = key
+                    return self._ask_auto_step(session, key), session
                 return self._summary(session)
         return [text_msg(
             "Não encontrei esse dado. Escreva o nome do dado que você quer "
             "corrigir.")], session
+
+    def _ask_auto_step(self, session, step):
+        """Ask one Auto datum (used when correcting a single field)."""
+        if step == "uso":
+            return [buttons_msg(TEXTO_3A_6, [
+                ("uso_particular", "Particular"),
+                ("uso_trabalho", "Trabalho"),
+                ("uso_app", "Aplicativo / Entrega"),
+            ])]
+        if step == "garagem":
+            return [buttons_msg(
+                "O carro fica em garagem fechada à noite?", [
+                    ("garagem_sim", "Sim"), ("garagem_nao", "Não")])]
+        if step == "seguro_atual":
+            return [buttons_msg("Você já tem seguro auto hoje?", [
+                ("seg_renovacao", "Sim, renovação"),
+                ("seg_novo", "Não, seguro novo")])]
+        prompts = {"nome": TEXTO_3A_1, "cpf": TEXTO_3A_2,
+                   "nascimento": TEXTO_3A_3, "cep": TEXTO_3A_4,
+                   "placa": TEXTO_3A_5,
+                   "marca": "Qual é a marca do carro?",
+                   "modelo_carro": "Qual é o modelo completo do carro?",
+                   "ano_carro": "Qual é o ano / modelo do carro?"}
+        return [text_msg(prompts.get(step, TEXTO_3A_1))]
+
+    def _maybe_back_to_summary(self, session):
+        """During a correction, return to the updated summary as soon as
+        the quote is complete again; otherwise None (keep collecting).
+        This is what makes the SEM PLACA chain work when correcting the
+        plate: marca/modelo/ano are still asked before the summary."""
+        if not session.get("correcting"):
+            return None
+        if _auto_complete(session["data"]):
+            session.pop("correcting", None)
+            out, _ = self._summary(session)
+            return out
+        return None
 
     # -- dúvidas --------------------------------------------------------
     def _handle_duvida_menu(self, session, text, interactive_id):
@@ -833,8 +909,10 @@ class Engine:
         session["data"]["pedido"] = raw
         session["data"]["tipo_pedido"] = session.get("step")
         # The reply usually starts with the client's name ("Maria Teste, ...").
+        # Only trust that pattern when a comma separates name from request:
+        # without one, the whole free text ("Quero alterar...") is not a name.
         first_part = raw.split(",")[0].strip()
-        if len(first_part.split()) >= 2:
+        if "," in raw and 2 <= len(first_part.split()) <= 4:
             session["data"]["nome"] = first_part
             session["first_name"] = first_name(first_part)
         session.update(state="paused", paused="michel",
@@ -876,6 +954,35 @@ def _is_greeting_text(t):
         return True
     return len(w) >= 2 and " ".join(w[:2]) in (
         "bom dia", "boa tarde", "boa noite")
+
+
+def _auto_complete(d):
+    """All Auto fields needed for a summary (doc: 'Placa ou
+    marca/modelo/ano'). Used after a correction: once the re-asked datum
+    is answered and the quote is complete again, show the summary."""
+    base = all(d.get(k) for k in ("nome", "cpf", "nascimento", "cep",
+                                  "uso", "garagem", "seguro_atual"))
+    placa = d.get("placa")
+    car = (placa and placa != "SEM PLACA") or all(
+        d.get(k) for k in ("marca", "modelo_carro", "ano_carro"))
+    return bool(base and car)
+
+
+def _valid_cpf(digits):
+    """CPF check digits (doc: 11 digits, with check digit). Rejects
+    all-same-digit sequences too."""
+    if len(digits) != 11 or len(set(digits)) == 1:
+        return False
+
+    def _check(digs, weights):
+        total = sum(int(d) * w for d, w in zip(digs, weights))
+        r = (total * 10) % 11
+        return 0 if r == 10 else r
+
+    d = [int(c) for c in digits]
+    if _check(d[:9], range(10, 1, -1)) != d[9]:
+        return False
+    return _check(d[:10], range(11, 1, -1)) == d[10]
 
 
 def _parse_valor(raw):
