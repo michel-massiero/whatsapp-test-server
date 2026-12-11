@@ -1010,21 +1010,22 @@ class Engine:
 
 # ---------------------------------------------------------------- intent
 
+_GREETING_PHRASES = ("bom dia", "boa tarde", "boa noite",
+                     "tudo bem", "td bem")
+_GREETING_WORD_RE = re.compile(r"oi+|ola+|opa+|hey+|alo+|eai|salve|fala")
+
+
 def _is_greeting_text(t):
-    """A greeting, optionally with a name — 'oi', 'boa tarde Michel'.
-    A greeting is never a valid answer to a data question. Punctuation
-    after the greeting words ('Boa tarde, ...') is ignored."""
-    w = (t or "").split()
-    if not w:
-        return False
-    first = w[0].strip(",.!?")
-    if first in ("oi", "ola", "hey"):
+    """A greeting anywhere in the message — 'oi', 'boa tarde Michel',
+    'Michel boa tarde tudo bem?', 'Olá Michel td bem?'. However the
+    client addresses Michel, a greeting is never a valid answer to a
+    data question. Whole words only, so 'noite' does not match 'oi'
+    and 'Marina Boa Vista' does not match 'boa tarde'."""
+    t = t or ""
+    if any(p in t for p in _GREETING_PHRASES):
         return True
-    if len(w) >= 2:
-        second = w[1].strip(",.!?")
-        return " ".join([first, second]) in (
-            "bom dia", "boa tarde", "boa noite")
-    return False
+    return any(_GREETING_WORD_RE.fullmatch(w)
+               for w in re.findall(r"[a-z]+", t))
 
 
 _NAME_FROM_GREETING_RE = re.compile(
@@ -1167,16 +1168,19 @@ def _extract_indicacao(text):
 
 
 def _is_greeting_only(t):
-    # A greeting, with nothing else in it — including a name attached
-    # ("bom dia michel", "oi michel", "boa tarde, tudo bem?") or a
-    # self-introduction ("boa tarde, meu nome é João Silva"). Intent
-    # words (quote, dúvida, já sou cliente, pessoal) are checked before
-    # this in _handle_first, so a greeting that also carries an intent
-    # never reaches here.
-    return t in ("oi", "ola", "bom dia", "boa tarde", "boa noite", "hey",
-                 "me indicaram seu contato", "me indicaram", "indicacao",
-                 "oi, tudo bem", "ola, tudo bem") or t.startswith("me indicaram") \
-        or _is_greeting_text(t)
+    # A greeting, with nothing else in it — however the client addresses
+    # Michel ("bom dia michel", "michel boa tarde tudo bem?",
+    # "ola michel td bem?", just "michel") or a self-introduction
+    # ("boa tarde, meu nome é João Silva"). Intent words (quote, dúvida,
+    # já sou cliente, pessoal) are checked before this in _handle_first,
+    # so a greeting that also carries an intent never reaches here.
+    if t in ("me indicaram seu contato", "me indicaram", "indicacao") \
+            or t.startswith("me indicaram"):
+        return True
+    if _is_greeting_text(t):
+        return True
+    words = re.findall(r"[a-z]+", t or "")
+    return "michel" in words and len(words) <= 6
 
 
 def _is_quote_intent(t):
