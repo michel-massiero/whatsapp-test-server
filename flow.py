@@ -45,7 +45,7 @@ from texts import (
     TEXTO_5, TEXTO_5_1, TEXTO_5_2, TEXTO_5_3, TEXTO_5_4, TEXTO_5_5,
     TEXTO_5_6_TEMPLATE, TEXTO_5_7,
     TEXTO_9_TEMPLATE, TEXTO_10, TEXTO_10F, TEXTO_10_1, TEXTO_11,
-    TEXTO_13, TEXTO_13_1, TEXTO_14_TEMPLATE,
+    TEXTO_13, TEXTO_13_1, TEXTO_14_TEMPLATE, TEXTO_HORARIO, TEXTO_CANCELAR,
 )
 
 BR_TZ = ZoneInfo("America/Sao_Paulo")
@@ -155,7 +155,9 @@ class Engine:
 
         # Global shortcuts, valid in any state (doc §3 / §4).
         t = norm(text or "")
-        if interactive_id == "main_pessoal" or t == "pessoal":
+        if (interactive_id == "main_pessoal" or t in (
+                "pessoal", "e pessoal", "eh pessoal", "assunto pessoal")
+                or t.startswith("e pessoal ")):
             return self._to_pessoal(session)
         if ("falar com o michel" in t or "quero falar com o michel" in t
                 or interactive_id == "ja_michel"):
@@ -241,6 +243,11 @@ class Engine:
             return [list_msg(TEXTO_5, "Escolher", JA_SOU_LIST)], session
         if iid == "main_pessoal":
             return self._to_pessoal(session)
+        if _is_hours_question(t):
+            # Pergunta sobre horário de funcionamento: resposta pronta
+            # (Texto horário) + menu principal, sem encaminhar ao Michel.
+            session.update(state="idle")
+            return [main_list_msg(TEXTO_HORARIO)], session
         if _is_greeting_only(t):
             session.update(state="idle")
             return [main_list_msg(TEXTO_0)], session
@@ -265,7 +272,7 @@ class Engine:
         if branch == "nautico":
             return self._start_nautico(session, text)
         if branch == "auto":
-            return self._start_auto(session)
+            return self._start_auto(session, text)
         if branch in ("residencial", "saude", "vida", "empresarial", "outro"):
             return self._start_other_branch(session, branch)
         return [list_msg(TEXTO_2, "Ver seguros", RAMO_LIST)], session
@@ -276,7 +283,7 @@ class Engine:
         if branch == "nautico":
             return self._start_nautico(session, text)
         if branch == "auto":
-            return self._start_auto(session)
+            return self._start_auto(session, text)
         if branch in ("residencial", "saude", "vida", "empresarial", "outro"):
             return self._start_other_branch(session, branch)
         # Branch not clear yet: Texto 2 + 7-option list.
@@ -291,6 +298,13 @@ class Engine:
         # it would show out of order and make "Vamos lá" meaningless.
         session.update(state="collecting", branch="nautico",
                        data=_extract_nautico(text))
+        # Nome dado logo na primeira mensagem ("Boa tarde, meu nome é
+        # João Silva, quero cotar..."): guarda-o já; a pergunta do nome
+        # é saltada e a LGPD continua a aparecer antes de avançar.
+        name = _extract_name_from_greeting(text)
+        if name:
+            session["data"]["nome"] = name
+            session["first_name"] = first_name(name)
         session["step"] = "inicio_nautico"
         return [buttons_msg(TEXTO_3N, [
             ("vamos_la_nautico", "Vamos lá"),
@@ -299,6 +313,15 @@ class Engine:
 
     def _ask_nautico_next(self, session):
         d = session["data"]
+        # Nome já dado na primeira mensagem: a LGPD continua obrigatória
+        # antes de avançar, mesmo que a pergunta do nome seja saltada.
+        if d.get("nome") and not session.get("lgpd_done"):
+            session.update(state="awaiting_lgpd",
+                           lgpd_pending=("nautico", "nome"))
+            return [buttons_msg(TEXTO_0_1, [
+                ("lgpd_sim", "Sim, continuar"),
+                ("lgpd_nao", "Não, obrigado"),
+            ])], session
         order = [
             ("nome", TEXTO_3N_1, True),
             ("fabricante", TEXTO_3N_2, False),
@@ -338,8 +361,14 @@ class Engine:
             ("cancelar", "Cancelar"),
         ])], session
 
-    def _start_auto(self, session):
+    def _start_auto(self, session, text=None):
         session.update(state="collecting", branch="auto", data={})
+        # Nome dado logo na primeira mensagem: guarda-o já; a pergunta
+        # do nome é saltada depois da LGPD.
+        name = _extract_name_from_greeting(text)
+        if name:
+            session["data"]["nome"] = name
+            session["first_name"] = first_name(name)
         # First Auto question asks for the name -> personal data -> LGPD first.
         session.update(state="awaiting_lgpd", lgpd_pending=("auto", "nome"))
         return [text_msg(TEXTO_3A), buttons_msg(TEXTO_0_1, [
@@ -379,6 +408,11 @@ class Engine:
                 session.update(state="collecting")
                 return self._ask_nautico_next(session)
             if branch == "auto":
+                # Nome já dado na primeira mensagem: salta a pergunta
+                # do nome e vai direto ao CPF.
+                if session["data"].get("nome"):
+                    session.update(state="collecting", step="cpf")
+                    return [text_msg(TEXTO_3A_2)], session
                 session.update(state="collecting", step="nome")
                 return [text_msg(TEXTO_3A_1)], session
             if branch in ("residencial", "saude", "vida", "empresarial"):
@@ -419,13 +453,18 @@ class Engine:
             return self._ask_nautico_next(session)
 
         if not interactive_id and _is_greeting_text(norm(raw)):
-            # A greeting ("Boa tarde Michel") is not an answer to a data
-            # question: repeat the current question instead of storing it.
-            return self._not_understood(session, {
-                "nome": TEXTO_3N_1, "fabricante": TEXTO_3N_2,
-                "fabricante_outro": TEXTO_3N_2_OUTRO, "modelo": TEXTO_3N_3,
-                "ano": TEXTO_3N_4, "valor": TEXTO_3N_5,
-                "pernoite": TEXTO_3N_6}.get(step, TEXTO_3N_1))
+            # A greeting that carries the name ("Boa tarde, meu nome é
+            # João Silva") answers the name question — use the name
+            # instead of asking again or storing the greeting as a name.
+            name = _extract_name_from_greeting(raw)
+            if name and step == "nome":
+                raw = name
+            else:
+                return self._not_understood(session, {
+                    "nome": TEXTO_3N_1, "fabricante": TEXTO_3N_2,
+                    "fabricante_outro": TEXTO_3N_2_OUTRO, "modelo": TEXTO_3N_3,
+                    "ano": TEXTO_3N_4, "valor": TEXTO_3N_5,
+                    "pernoite": TEXTO_3N_6}.get(step, TEXTO_3N_1))
 
         if step == "fabricante":
             if interactive_id == "fab_seadoo":
@@ -449,9 +488,12 @@ class Engine:
             else:
                 return self._not_understood(session, TEXTO_3N_2_OUTRO)
         elif step == "nome":
-            if len(raw.split()) >= 2:
-                d["nome"] = raw
-                session["first_name"] = first_name(raw)
+            # "Meu nome é João Silva" (no greeting): store the name,
+            # not the whole sentence.
+            name = _extract_name_from_greeting(raw) or raw
+            if len(name.split()) >= 2:
+                d["nome"] = name
+                session["first_name"] = first_name(name)
             else:
                 return self._missing(session, "nome completo do proprietário",
                                      "Ex.: Maria Silva Santos")
@@ -476,11 +518,19 @@ class Engine:
                 d["valor"] = f"{val:,}".replace(",", ".")
             else:
                 return [text_msg(
-                    "Só o valor, por favor. Ex.: 85000.")], session
+                    "Só o valor, por favor. Ex.: 85000 ou oitenta mil.")], session
         elif step == "pernoite":
             cep = re.sub(r"[^\d]", "", raw or "")
             if len(cep) == 8:
                 d["pernoite"] = f"CEP {cep[:5]}-{cep[5:]}"
+            elif re.fullmatch(r"[\d\s-]+", raw or ""):
+                # Só dígitos, mas não 8: um CEP incompleto, não um nome
+                # de marina. Avisa que faltam dígitos em vez de guardar
+                # um CEP errado como se fosse marina.
+                return self._not_understood(
+                    session, "Esse CEP parece incompleto — faltam dígitos. "
+                             "Pode enviar o CEP completo com 8 dígitos "
+                             "(ex.: 11270-075) ou o nome da marina?")
             elif raw:
                 d["pernoite"] = raw  # marina name
             else:
@@ -513,14 +563,23 @@ class Engine:
             return [text_msg("Pode me passar agora?")], session
 
         if not interactive_id and _is_greeting_text(norm(raw)):
-            # A greeting is not an answer to a data question.
-            q = questions.get(step) or "Pode me passar agora?"
-            return self._not_understood(session, q)
+            # A greeting that carries the name ("Boa tarde, meu nome é
+            # João Silva") answers the name question — use the name
+            # instead of asking again or storing the greeting as a name.
+            name = _extract_name_from_greeting(raw)
+            if name and step == "nome":
+                raw = name
+            else:
+                q = questions.get(step) or "Pode me passar agora?"
+                return self._not_understood(session, q)
 
         if step == "nome":
-            if len(raw.split()) >= 2:
-                d["nome"] = raw
-                session["first_name"] = first_name(raw)
+            # "Meu nome é João Silva" (no greeting): store the name,
+            # not the whole sentence.
+            name = _extract_name_from_greeting(raw) or raw
+            if len(name.split()) >= 2:
+                d["nome"] = name
+                session["first_name"] = first_name(name)
             else:
                 return self._missing(session, "nome completo",
                                      "Ex.: Maria Silva Santos")
@@ -713,7 +772,7 @@ class Engine:
                 f"(ex.: {', '.join(fields)}).")], session
         if interactive_id == "cancelar" or norm(text or "") == "cancelar":
             session.update(state="done", step=None)
-            return [text_msg(TEXTO_10_1)], session
+            return [text_msg(TEXTO_CANCELAR)], session
         return [buttons_msg("Está tudo correto?", [
             ("confirmar_enviar", "Confirmar e enviar"),
             ("corrigir", "Corrigir um dado"),
@@ -836,18 +895,18 @@ class Engine:
         if "pagamento" in t or "parcelamento" in t:
             return self._handle_duvida_menu(session, None, "duvida_pagamento")
         if t:
-          # The client already wrote the doubt: treat it as the doubt.
-          # (Texto 4.7 + Michel) instead of asking them to write it.
-          # again — unless they only said they HAVE a doubt.
-          if t in ("tenho uma duvida", "uma duvida", "duvida",
-                            "pergunta", "ajuda", "preciso de ajuda"):
-                              session.update(state="duvida_free")
-                              return [text_msg(TEXTO_4_6)], session
+            # The client already wrote the doubt: treat it as the doubt
+            # (Texto 4.7 + Michel) instead of asking them to write it
+            # again — unless they only said they HAVE a doubt.
+            if t in ("tenho uma duvida", "uma duvida", "duvida",
+                     "pergunta", "ajuda", "preciso de ajuda"):
+                session.update(state="duvida_free")
+                return [text_msg(TEXTO_4_6)], session
             session.update(state="duvida_free")
-          return self._handle_duvida_free(session, text, interactive_id)
+            return self._handle_duvida_free(session, text, interactive_id)
         return [list_msg(TEXTO_4, "Ver dúvidas", DUVIDA_LIST)], session
-    
-  def _handle_duvida_free(self, session, text, interactive_id):
+
+    def _handle_duvida_free(self, session, text, interactive_id):
         # The robot only answers the FAQ texts. A specific case goes to
         # Michel (Texto 4.7) — never invent an answer.
         raw = (text or "").strip()
@@ -953,14 +1012,36 @@ class Engine:
 
 def _is_greeting_text(t):
     """A greeting, optionally with a name — 'oi', 'boa tarde Michel'.
-    A greeting is never a valid answer to a data question."""
+    A greeting is never a valid answer to a data question. Punctuation
+    after the greeting words ('Boa tarde, ...') is ignored."""
     w = (t or "").split()
     if not w:
         return False
-    if w[0] in ("oi", "ola", "hey"):
+    first = w[0].strip(",.!?")
+    if first in ("oi", "ola", "hey"):
         return True
-    return len(w) >= 2 and " ".join(w[:2]) in (
-        "bom dia", "boa tarde", "boa noite")
+    if len(w) >= 2:
+        second = w[1].strip(",.!?")
+        return " ".join([first, second]) in (
+            "bom dia", "boa tarde", "boa noite")
+    return False
+
+
+_NAME_FROM_GREETING_RE = re.compile(
+    r"(?i:(?:meu nome\s+(?:é|e)|me chamo|sou\s+(?:o|a)|aqui\s+(?:é|e)\s*(?:o|a)?))\s+"
+    r"([A-ZÀ-Ú][a-zà-ú]+(?:\s+(?:da|de|do|dos|das)\s+[A-ZÀ-Ú][a-zà-ú]+|\s+[A-ZÀ-Ú][a-zà-ú]+){1,3})")
+
+
+def _extract_name_from_greeting(text):
+    """Name given inside a greeting: 'Boa tarde, meu nome é João Silva',
+    'Oi, sou o Carlos Teste', 'Aqui é a Maria Souza'. Returns the name
+    or None. Requires capitalised words so the name boundary is clear —
+    an all-lowercase 'meu nome é joão silva' is not extracted."""
+    m = _NAME_FROM_GREETING_RE.search(text or "")
+    if not m:
+        return None
+    name = m.group(1).strip()
+    return name if len(name.split()) >= 2 else None
 
 
 def _auto_complete(d):
@@ -994,10 +1075,16 @@ def _valid_cpf(digits):
 
 def _parse_valor(raw):
     """Brazilian money input -> integer reais. Handles '90 mil' (= 90000),
-    'R$ 85.000', '85.000,00' and plain '85000'."""
+    'R$ 85.000', '85.000,00', plain '85000' and values written out in
+    Portuguese ('oitenta mil' = 80000)."""
     t = norm(raw or "").replace("r$", "").strip()
     if not t:
         return None
+    if re.search(r"[a-z]", t) and not re.search(r"\d", t):
+        # No digits at all: try number words ("oitenta mil").
+        val = _parse_valor_extenso(t)
+        if val:
+            return val
     mult = 1
     if "mil" in t:
         mult = 1000
@@ -1014,6 +1101,54 @@ def _parse_valor(raw):
     except ValueError:
         return None
     return int(val) if val > 0 else None
+
+
+_NUM_WORDS = {
+    "zero": 0, "um": 1, "uma": 1, "dois": 2, "duas": 2, "tres": 3,
+    "quatro": 4, "cinco": 5, "seis": 6, "sete": 7, "oito": 8, "nove": 9,
+    "dez": 10, "onze": 11, "doze": 12, "treze": 13, "quatorze": 14,
+    "catorze": 14, "quinze": 15, "dezesseis": 16, "dezessete": 17,
+    "dezoito": 18, "dezenove": 19, "vinte": 20, "trinta": 30,
+    "quarenta": 40, "cinquenta": 50, "sessenta": 60, "setenta": 70,
+    "oitenta": 80, "noventa": 90, "cem": 100, "cento": 100,
+    "duzentos": 200, "trezentos": 300, "quatrocentos": 400,
+    "quinhentos": 500, "seiscentos": 600, "setecentos": 700,
+    "oitocentos": 800, "novecentos": 900,
+}
+
+
+def _parse_valor_extenso(t):
+    """Portuguese number words -> integer reais. 'oitenta mil' -> 80000,
+    'noventa e cinco mil e quinhentos' -> 95500, 'um milhao' -> 1000000.
+    Returns None when the text is not a number."""
+    words = [w for w in re.findall(r"[a-z]+", t)
+             if w not in ("e", "reais", "real", "de")]
+    if not words:
+        return None
+    if any(w not in _NUM_WORDS and w not in (
+            "mil", "milhao", "milhoes", "bilhao", "bilhoes") for w in words):
+        return None
+    total, current = 0, 0
+    for w in words:
+        if w in _NUM_WORDS:
+            current += _NUM_WORDS[w]
+        elif w == "mil":
+            total += (current or 1) * 1000
+            current = 0
+        elif w in ("milhao", "milhoes"):
+            total += (current or 1) * 1_000_000
+            current = 0
+        elif w in ("bilhao", "bilhoes"):
+            total += (current or 1) * 1_000_000_000
+            current = 0
+    total += current
+    return total if total > 0 else None
+
+
+def _is_hours_question(t):
+    """'qual o horário de funcionamento?', 'até que horas atendem?'."""
+    return any(k in t for k in (
+        "horario", "funcionamento", "que horas", "aberto"))
 
 
 def _extract_indicacao(text):

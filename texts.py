@@ -266,6 +266,23 @@ TEXTO_10_1 = (
     "O menu aparece de novo automaticamente.\n\n"
     "Obrigado pela confiança na Nobre!"
 )
+# Resposta pronta para pergunta sobre horário de funcionamento.
+# A cotação só sobe no sistema em horário comercial, mas os dados podem
+# ser enviados a qualquer hora; se alguém da equipe vir a mensagem fora
+# do horário, entra em contato.
+TEXTO_HORARIO = (
+    "O atendimento para cotações funciona em horário comercial, das 08h30 "
+    "às 18h00 (horário de Brasília). Você pode enviar os dados a qualquer "
+    "hora por aqui — e se alguém da nossa equipe vir a sua mensagem fora "
+    "do horário, entra em contato com você. 👍"
+)
+# Confirmação explícita do cancelamento (doc: "confirmar o cancelamento
+# e encerrar"). O fecho genérico (Texto 10.1) não dizia que a cotação
+# tinha sido cancelada.
+TEXTO_CANCELAR = (
+    "Tudo bem, cancelei a sua cotação. 👍\n\n"
+    "Se quiser retomar depois, é só escrever aqui."
+)
 TEXTO_11 = (
     "Só um aviso: você pode enviar os dados e tirar dúvidas por aqui a qualquer "
     "hora. Mas o orçamento só sobe no sistema em horário comercial, das 08h30 "
