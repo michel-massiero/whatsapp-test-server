@@ -82,6 +82,85 @@ def is_exception(sender):
 
 engine = Engine()
 
+# ------------------------------------------------------- status replies
+# Michel posts WhatsApp Status (stories) about his routine to engage
+# clients (2026-12-11). A reply to a Status is a personal conversation
+# for Michel — the bot must NOT answer it with the greeting/menu.
+#
+# Honest limitation: Meta does not publicly document an explicit
+# "status reply" marker in the Cloud API / coexistence webhook. What is
+# documented: quote-replies carry msg["context"] = {"from": ...,
+# "id": <wamid of the quoted message>}. A Status reply quotes the
+# status itself, whose wamid the bot never sent and never saw in the
+# conversation. So detection is defensive:
+#   (a) any explicit status marker if Meta ever sends one (checked in
+#       msg/context: keys mentioning "status", or referred_product), or
+#   (b) context.id present but UNKNOWN to this conversation.
+# To make (b) work we record, per session, the wamids we know: messages
+# the bot sent (from the Meta API response), Michel's app echoes, and
+# the client's own inbound messages. A quote-reply to any of those is a
+# normal message. Trade-off: quoting a message from before the bot was
+# connected (unknown wamid) is treated as a Status reply — silence and
+# pause for Michel, which is the safe failure mode. This can only be
+# fully validated once the official number is connected and someone
+# replies to a real Status.
+KNOWN_IDS_LIMIT = 100
+ACTIVE_STATES = ("collecting", "awaiting_ramo", "awaiting_lgpd",
+                 "awaiting_summary", "awaiting_indicacao",
+                 "awaiting_correction", "duvida_menu", "duvida_resolveu",
+                 "duvida_free", "ja_sou_menu", "ja_sou_collect")
+
+
+def remember_message_id(session, wamid):
+    if not wamid:
+        return
+    ids = session.setdefault("known_message_ids", [])
+    if wamid not in ids:
+        ids.append(wamid)
+        del ids[:-KNOWN_IDS_LIMIT]
+
+
+def extract_sent_wamid(result):
+    """Wamid from a Meta send response, or None (dry-run/error)."""
+    try:
+        return result["messages"][0]["id"]
+    except (KeyError, IndexError, TypeError):
+        return None
+
+
+def is_status_reply(msg, session):
+    context = msg.get("context") or {}
+    # (a) Explicit markers, if Meta sends any.
+    for container in (msg, context):
+        for key in container:
+            if "status" in str(key).lower():
+                return True
+    if context.get("referred_product") or msg.get("referred_product"):
+        return True
+    # (b) Quote-reply to a wamid this conversation has never seen.
+    quoted = context.get("id")
+    if quoted and quoted not in session.get("known_message_ids", []):
+        return True
+    return False
+
+
+def handle_status_reply(session):
+    """Silence for a Status reply. Pauses as "michel" (7-day return)
+    unless an attendance is actively in progress — then the flow state
+    is preserved untouched and only this message is ignored.
+    "pessoal"/"excecao" are never overwritten."""
+    now = datetime.now(timezone.utc).isoformat()
+    session["last_message_at"] = now
+    session["tags"] = sorted(set(session.get("tags", []))
+                             | {"resposta-status"})
+    if session.get("paused") in ("pessoal", "excecao"):
+        return session
+    if session.get("state") in ACTIVE_STATES and not session.get("paused"):
+        return session
+    session.update(state="paused", paused="michel", paused_at=now,
+                   step=None, branch=None)
+    return session
+
 
 # ---------------------------------------------------------------- storage
 
@@ -207,6 +286,7 @@ def process_inbound(payload):
                     log_event("michel_echo", recipient,
                               {"id": eid, "type": echo.get("type")})
                     session = sessions.get(recipient) or new_session(recipient)
+                    remember_message_id(session, eid)
                     if session.get("paused") not in ("pessoal", "excecao"):
                         now = datetime.now(timezone.utc).isoformat()
                         session.update(state="paused", paused="michel",
@@ -236,6 +316,17 @@ def process_inbound(payload):
                         set(session.get("tags", [])) | {"excecao"})
                     sessions[sender] = session
                     continue
+                if msg.get("type") == "reaction":
+                    # A reaction (to a Status or any message) never gets
+                    # a bot reply; state is left exactly as it was.
+                    remember_message_id(session, mid)
+                    sessions[sender] = session
+                    continue
+                if is_status_reply(msg, session):
+                    remember_message_id(session, mid)
+                    sessions[sender] = handle_status_reply(session)
+                    continue
+                remember_message_id(session, mid)
                 text, interactive_id = None, None
                 if msg.get("type") == "text":
                     text = msg.get("text", {}).get("body")
@@ -254,8 +345,10 @@ def process_inbound(payload):
                     .get("profile", {}).get("name"))
                 sessions[sender] = session
                 for out in outbounds:
-                    send_to_meta(sender, out)
+                    result = send_to_meta(sender, out)
+                    remember_message_id(session, extract_sent_wamid(result))
                     sent += 1
+                sessions[sender] = session
             # Statuses (delivered/read) are logged, not answered.
             for st in value.get("statuses", []):
                 log_event("status", st.get("recipient_id"), st)
@@ -347,7 +440,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    host = os.environ.get("HOST", "0.0.0.0")  # Render requires 0.0.0.0; override with HOST=127.0.0.1 for local runs
+    host = os.environ.get("HOST", "127.0.0.1")
     port = int(os.environ.get("PORT", "3000"))
     if not VERIFY_TOKEN:
         print("WARNING: WHATSAPP_VERIFY_TOKEN not set — webhook "

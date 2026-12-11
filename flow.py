@@ -134,6 +134,7 @@ def new_session(sender):
         "paused_at": None,
         "last_message_at": None,
         "first_name": None,
+        "known_message_ids": [],  # wamids seen/sent (status-reply check)
     }
 
 
