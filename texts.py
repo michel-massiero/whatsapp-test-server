@@ -55,8 +55,11 @@ TEXTO_3N_4 = (
 )
 TEXTO_3N_5 = (
     "5 de 6 — Qual foi o valor pago pelo jetski? (em R$)\n\n"
-    "Ex.: 85000 ou R$ 85.000.\n"
     "Esse valor é a base da cotação, então vale conferir na nota / recibo."
+)
+TEXTO_INDICACAO = (
+    "Só para cadastro: quem te indicou a Nobre Corretora?\n\n"
+    "Se preferir, pode pular."
 )
 TEXTO_3N_6 = (
     "6 de 6 — Onde o jetski fica guardado / pernoita?\n\n"
@@ -70,11 +73,7 @@ TEXTO_9N_TEMPLATE = (
     "• Modelo: {modelo}\n"
     "• Ano: {ano}\n"
     "• Valor: R$ {valor}\n"
-    "• Pernoite: {pernoite}\n"
-    "• Nome da embarcação: A DEFINIR\n"
-    "• Franquia: máxima\n"
-    "• Responsabilidade civil: R$ 30.000\n"
-    "• Transporte terrestre: incluído\n\n"
+    "• Pernoite: {pernoite}\n\n"
     "Está tudo correto?"
 )
 
