@@ -846,7 +846,8 @@ class Engine:
             session.update(state="duvida_free")
           return self._handle_duvida_free(session, text, interactive_id)
         return [list_msg(TEXTO_4, "Ver dúvidas", DUVIDA_LIST)], session
-    def _handle_duvida_free(self, session, text, interactive_id):
+    
+  def _handle_duvida_free(self, session, text, interactive_id):
         # The robot only answers the FAQ texts. A specific case goes to
         # Michel (Texto 4.7) — never invent an answer.
         raw = (text or "").strip()
