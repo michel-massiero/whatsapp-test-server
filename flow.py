@@ -16,8 +16,10 @@ Rules implemented from the v3 document:
 - LGPD Texto 0.1 before the FIRST question that asks for personal data
   (nome completo, CPF, data de nascimento, CEP). Exception: "Já sou
   cliente" path never gets Texto 0.1.
-- Náutico: 6 questions; Essor defaults appear ONLY in the summary
-  (Texto 9N). Missing required data -> Texto 14, never advance.
+- Náutico: 6 questions; Essor defaults (nome da embarcação A DEFINIR,
+  franquia máxima, RC R$ 30.000, transporte terrestre) are internal only
+  and are NEVER shown to the client — not even in the summary.
+  Missing required data -> Texto 14, never advance.
 - Business hours (America/Sao_Paulo 08:30-18:00): Texto 10 inside,
   Texto 10F outside.
 - 2 failed understandings -> Texto 13.1 + forward to Michel (Texto 5.4
@@ -35,7 +37,7 @@ from texts import (
     MAIN_LIST, RAMO_LIST, JA_SOU_LIST, DUVIDA_LIST,
     TEXTO_0, TEXTO_0_1, TEXTO_0_2, TEXTO_1, TEXTO_2,
     TEXTO_3N, TEXTO_3N_1, TEXTO_3N_2, TEXTO_3N_2_OUTRO, TEXTO_3N_3,
-    TEXTO_3N_4, TEXTO_3N_5, TEXTO_3N_6, TEXTO_9N_TEMPLATE,
+    TEXTO_3N_4, TEXTO_3N_5, TEXTO_3N_6, TEXTO_9N_TEMPLATE, TEXTO_INDICACAO,
     TEXTO_3A, TEXTO_3A_1, TEXTO_3A_2, TEXTO_3A_3, TEXTO_3A_4, TEXTO_3A_5,
     TEXTO_3A_6, TEXTO_3A_7,
     TEXTO_3R, TEXTO_3S, TEXTO_3V, TEXTO_3E, TEXTO_3O,
@@ -174,6 +176,8 @@ class Engine:
             return self._handle_collect(session, text, interactive_id)
         if state == "awaiting_summary":
             return self._handle_summary(session, text, interactive_id)
+        if state == "awaiting_indicacao":
+            return self._handle_indicacao(session, text, interactive_id)
         if state == "duvida_menu":
             return self._handle_duvida_menu(session, text, interactive_id)
         if state == "duvida_resolveu":
@@ -218,6 +222,13 @@ class Engine:
     def _handle_first(self, session, text, interactive_id, sender_name):
         t = norm(text or "")
         iid = interactive_id or ""
+
+        # Remember who referred the client, when they say so themselves
+        # ("o João me indicou") — so the referral question is skipped later.
+        if not session.get("indicacao"):
+            ind = _extract_indicacao(text)
+            if ind:
+                session["indicacao"] = ind
 
         if iid == "main_cotacao" or _is_quote_intent(t):
             return self._start_quote(session, text)
@@ -273,19 +284,19 @@ class Engine:
         return [list_msg(TEXTO_2, "Ver seguros", RAMO_LIST)], session
 
     def _start_nautico(self, session, text):
-              # v3 doc: Texto 3N intro ONLY, with [Vamos lá] [Voltar ao menu].
-              # The first question (1 de 6, nome) comes only after "Vamos lá",
-              # via _ask_nautico_next — which shows the LGPD notice first,
-              # because nome is personal data. Never ask modelo (3 de 6) here:
-              # it would show out of order and make "Vamos lá" meaningless.
-              session.update(state="collecting", branch="nautico",
-                                                    data=_extract_nautico(text))
-              session["step"] = "inicio_nautico"
-              return [buttons_msg(TEXTO_3N, [
-                            ("vamos_la_nautico", "Vamos lá"),
-                            ("voltar_menu", "Voltar ao menu"),
-              ])], session
-      
+        # v3 doc: Texto 3N intro ONLY, with [Vamos lá] [Voltar ao menu].
+        # The first question (1 de 6, nome) comes only after "Vamos lá",
+        # via _ask_nautico_next — which shows the LGPD notice first,
+        # because nome is personal data. Never ask modelo (3 de 6) here:
+        # it would show out of order and make "Vamos lá" meaningless.
+        session.update(state="collecting", branch="nautico",
+                       data=_extract_nautico(text))
+        session["step"] = "inicio_nautico"
+        return [buttons_msg(TEXTO_3N, [
+            ("vamos_la_nautico", "Vamos lá"),
+            ("voltar_menu", "Voltar ao menu"),
+        ])], session
+
     def _ask_nautico_next(self, session):
         d = session["data"]
         order = [
@@ -314,7 +325,8 @@ class Engine:
                         ("fab_outro", "Outro"),
                     ])], session
                 return [text_msg(question)], session
-        # All six collected -> summary (Texto 9N), Essor params only here.
+        # All six collected -> summary (Texto 9N): only the 6 collected
+        # data. Essor internal params are never shown to the client.
         session.update(state="awaiting_summary", step=None)
         summary = TEXTO_9N_TEMPLATE.format(
             primeiro_nome=first_name(d.get("nome")),
@@ -395,10 +407,25 @@ class Engine:
         raw = (text or "").strip()
 
         if interactive_id == "vamos_la_nautico" or step == "inicio_nautico":
-                      # Intro confirmed (or free-text reply to the intro): advance
-                      # to the next missing datum in order — LGPD first when nome
-                      # is next, since nome is personal data.
-                      return self._ask_nautico_next(session)
+            # Intro confirmed (or free-text reply to the intro): advance
+            # to the next missing datum in order — LGPD first when nome
+            # is next, since nome is personal data.
+            return self._ask_nautico_next(session)
+
+        if interactive_id == "vou_enviar_agora":
+            # "Vou enviar agora" means the client is ABOUT to type the
+            # datum. It is not the datum itself: re-ask the current
+            # question and wait for free text.
+            return self._ask_nautico_next(session)
+
+        if not interactive_id and _is_greeting_text(norm(raw)):
+            # A greeting ("Boa tarde Michel") is not an answer to a data
+            # question: repeat the current question instead of storing it.
+            return self._not_understood(session, {
+                "nome": TEXTO_3N_1, "fabricante": TEXTO_3N_2,
+                "fabricante_outro": TEXTO_3N_2_OUTRO, "modelo": TEXTO_3N_3,
+                "ano": TEXTO_3N_4, "valor": TEXTO_3N_5,
+                "pernoite": TEXTO_3N_6}.get(step, TEXTO_3N_1))
 
         if step == "fabricante":
             if interactive_id == "fab_seadoo":
@@ -444,9 +471,9 @@ class Engine:
                 return self._not_understood(
                     session, TEXTO_3N_4 + "\n\nEscreva só o ano. Ex.: 2023.")
         elif step == "valor":
-            digits = re.sub(r"[^\d]", "", raw or "")
-            if digits and int(digits) > 0:
-                d["valor"] = f"{int(digits):,}".replace(",", ".")
+            val = _parse_valor(raw)
+            if val:
+                d["valor"] = f"{val:,}".replace(",", ".")
             else:
                 return [text_msg(
                     "Só o valor, por favor. Ex.: 85000.")], session
@@ -475,6 +502,20 @@ class Engine:
                      "nascimento": TEXTO_3A_3, "cep": TEXTO_3A_4,
                      "placa": TEXTO_3A_5, "uso": TEXTO_3A_6,
                      "garagem": TEXTO_3A_7, "seguro_atual": TEXTO_3A_7}
+
+        if interactive_id == "vou_enviar_agora":
+            # "Vou enviar agora" means the client is ABOUT to type the
+            # datum. It is not the datum itself: re-ask the current
+            # question and wait for free text.
+            q = questions.get(step)
+            if q:
+                return [text_msg(q)], session
+            return [text_msg("Pode me passar agora?")], session
+
+        if not interactive_id and _is_greeting_text(norm(raw)):
+            # A greeting is not an answer to a data question.
+            q = questions.get(step) or "Pode me passar agora?"
+            return self._not_understood(session, q)
 
         if step == "nome":
             if len(raw.split()) >= 2:
@@ -634,12 +675,16 @@ class Engine:
     def _handle_summary(self, session, text, interactive_id):
         if interactive_id == "confirmar_enviar" or norm(text or "") in (
                 "confirmar", "confirmar e enviar"):
-            session.update(state="done", step=None)
-            session["tags"] = sorted(set(session.get("tags", []))
-                                     | {"cotacao-solicitada"})
-            # Inside business hours -> Texto 10, outside -> Texto 10F.
-            return [text_msg(TEXTO_10 if in_business_hours(self.now)
-                             else TEXTO_10F)], session
+            # Quote confirmed. Before closing, ask once who referred the
+            # client — only when they have not said so already. It is
+            # optional and never blocks the quote.
+            if not session.get("indicacao") and not session.get("indicacao_asked"):
+                session.update(state="awaiting_indicacao", step=None,
+                               indicacao_asked=True)
+                return [buttons_msg(TEXTO_INDICACAO, [
+                    ("indicacao_pular", "Prefiro não dizer"),
+                ])], session
+            return self._finish_quote(session)
         if interactive_id == "corrigir" or norm(text or "") == "corrigir um dado":
             session.update(state="awaiting_correction")
             fields = list(session["data"].keys())
@@ -653,6 +698,27 @@ class Engine:
             ("confirmar_enviar", "Confirmar e enviar"),
             ("corrigir", "Corrigir um dado"),
             ("cancelar", "Cancelar")])], session
+
+    def _finish_quote(self, session):
+        session.update(state="done", step=None)
+        session["tags"] = sorted(set(session.get("tags", []))
+                                 | {"cotacao-solicitada"})
+        # Inside business hours -> Texto 10, outside -> Texto 10F.
+        return [text_msg(TEXTO_10 if in_business_hours(self.now)
+                         else TEXTO_10F)], session
+
+    def _handle_indicacao(self, session, text, interactive_id):
+        raw = (text or "").strip()
+        if interactive_id == "indicacao_pular" or norm(raw) in (
+                "pular", "prefiro nao dizer", "nao dizer", "nao sei"):
+            session["indicacao"] = None
+            return self._finish_quote(session)
+        if raw:
+            session["indicacao"] = raw
+            return self._finish_quote(session)
+        return [buttons_msg(TEXTO_INDICACAO, [
+            ("indicacao_pular", "Prefiro não dizer"),
+        ])], session
 
     def _handle_correction(self, session, text, interactive_id):
         raw = norm(text or "")
@@ -799,6 +865,57 @@ class Engine:
 
 
 # ---------------------------------------------------------------- intent
+
+def _is_greeting_text(t):
+    """A greeting, optionally with a name — 'oi', 'boa tarde Michel'.
+    A greeting is never a valid answer to a data question."""
+    w = (t or "").split()
+    if not w:
+        return False
+    if w[0] in ("oi", "ola", "hey"):
+        return True
+    return len(w) >= 2 and " ".join(w[:2]) in (
+        "bom dia", "boa tarde", "boa noite")
+
+
+def _parse_valor(raw):
+    """Brazilian money input -> integer reais. Handles '90 mil' (= 90000),
+    'R$ 85.000', '85.000,00' and plain '85000'."""
+    t = norm(raw or "").replace("r$", "").strip()
+    if not t:
+        return None
+    mult = 1
+    if "mil" in t:
+        mult = 1000
+        t = t.replace("mil", "").strip()
+    t = re.sub(r"[^\d.,]", "", t)
+    if not t:
+        return None
+    if "," in t:
+        t = t.replace(".", "").replace(",", ".")
+    else:
+        t = t.replace(".", "")
+    try:
+        val = float(t) * mult
+    except ValueError:
+        return None
+    return int(val) if val > 0 else None
+
+
+def _extract_indicacao(text):
+    """Referrer name when the client says who referred them, e.g.
+    'o João me indicou', 'fui indicado pelo João'."""
+    raw = text or ""
+    m = re.search(r"\b([A-ZÀ-Ú][a-zà-ú]+(?:\s+[A-ZÀ-Ú][a-zà-ú]+)?)"
+                  r"\s+me indicou\b", raw)
+    if m:
+        return m.group(1)
+    m = re.search(r"\bindicad[oa]\s+pel[oa]\s+"
+                  r"([A-ZÀ-Ú][a-zà-ú]+(?:\s+[A-ZÀ-Ú][a-zà-ú]+)?)\b", raw)
+    if m:
+        return m.group(1)
+    return None
+
 
 def _is_greeting_only(t):
     return t in ("oi", "ola", "bom dia", "boa tarde", "boa noite", "hey",
