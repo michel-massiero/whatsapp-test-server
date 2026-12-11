@@ -243,6 +243,7 @@ class Handler(BaseHTTPRequestHandler):
             redacted = {
                 s: {"state": v.get("state"), "branch": v.get("branch"),
                     "tags": v.get("tags"), "paused": v.get("paused"),
+                    "indicacao": v.get("indicacao"),
                     "data": v.get("data"), "last_message_at": v.get("last_message_at")}
                 for s, v in sessions.items()
             }
@@ -300,7 +301,7 @@ def main():
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nStopping.", flush=True)
+        print("\nStopping.")
 
 
 if __name__ == "__main__":
