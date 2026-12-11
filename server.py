@@ -26,6 +26,7 @@ Config is via environment variables ONLY — never hardcode a token:
   PORT                    default 3000
   HOST                    default 127.0.0.1
 """
+import copy
 import hashlib
 import hmac
 import json
@@ -226,6 +227,19 @@ def send_to_meta(to, payload):
         return {"error": exc.code, "body": err}
 
 
+
+def send_result_status(result):
+    """Distingue tentativa × aceito pela API × rejeitado (Etapa 1.6).
+    Dry-run conta como aceito simulado; erro da Meta é rejeitado;
+    resposta com wamid é aceito pela API (entrega é status posterior)."""
+    if not isinstance(result, dict):
+        return "rejected"
+    if result.get("error"):
+        return "rejected"
+    if result.get("dry_run"):
+        return "accepted"
+    return "accepted" if extract_sent_wamid(result) else "rejected"
+
 def build_template_payload(template_name, to, params, document_media_id=None):
     """Section-14 approved template payload. params = [{{1}}, {{2}}, ...]."""
     tpl = TEMPLATES[template_name]
@@ -266,7 +280,9 @@ def process_inbound(payload):
     """Handle one Meta webhook payload. Returns (http_status, summary)."""
     sessions = load_sessions()
     processed = _load_json(PROCESSED_FILE, [])
-    sent = 0
+    sent = 0          # aceitos pela API (ou dry-run)
+    attempted = 0     # tentativas de envio
+    failed = 0        # rejeitados pela Meta
     for entry in payload.get("entry", []):
         for change in entry.get("changes", []):
             value = change.get("value", {})
@@ -327,6 +343,20 @@ def process_inbound(payload):
                     sessions[sender] = handle_status_reply(session)
                     continue
                 remember_message_id(session, mid)
+                # Mídia (áudio/foto/PDF/vídeo): tipo + id para o motor
+                # confirmar recebimento sem fingir análise (Etapa 1.7).
+                # Exceções, reações e Status já foram tratados acima e
+                # continuam em silêncio.
+                media_type = msg.get("type") if msg.get("type") in (
+                    "audio", "voice", "image", "document", "video") else None
+                media_id = None
+                if media_type:
+                    media_id = (msg.get(media_type) or {}).get("id")
+                # Snapshot pré-mensagem: se TODOS os envios forem
+                # rejeitados, a sessão volta ao estado anterior — o
+                # fluxo não avança como se o cliente tivesse recebido
+                # uma pergunta que não foi enviada (Etapa 1.6).
+                snapshot = copy.deepcopy(session)
                 text, interactive_id = None, None
                 if msg.get("type") == "text":
                     text = msg.get("text", {}).get("body")
@@ -342,19 +372,65 @@ def process_inbound(payload):
                 outbounds, session = engine.handle(
                     session, text=text, interactive_id=interactive_id,
                     sender_name=value.get("contacts", [{}])[0]
-                    .get("profile", {}).get("name"))
+                    .get("profile", {}).get("name"),
+                    media_type=media_type, media_id=media_id)
                 sessions[sender] = session
+                results = []
                 for out in outbounds:
+                    attempted += 1
                     result = send_to_meta(sender, out)
-                    remember_message_id(session, extract_sent_wamid(result))
-                    sent += 1
+                    status = send_result_status(result)
+                    results.append((out, result, status))
+                    if status == "accepted":
+                        remember_message_id(session,
+                                            extract_sent_wamid(result))
+                        sent += 1
+                    else:
+                        failed += 1
+                        log_event("send_rejected", sender,
+                                  {"result": result})
+                if outbounds and all(st == "rejected"
+                                     for _, _, st in results):
+                    # Nada chegou: rollback integral do avanço de fluxo
+                    # (mantém ids conhecidos e marca a falha).
+                    known = session.get("known_message_ids", [])
+                    session = snapshot
+                    session["known_message_ids"] = known
+                    session["send_failed"] = {
+                        "at": datetime.now(timezone.utc).isoformat(),
+                        "payloads": len(outbounds)}
+                    session["tags"] = sorted(
+                        set(session.get("tags", [])) | {"envio-falhou"})
+                elif any(st == "rejected" for _, _, st in results):
+                    # Sucesso parcial: mantém o estado (reenviar tudo
+                    # duplicaria o que chegou) e registra o que faltou
+                    # para o operador, sem duplicar cotação.
+                    session["undelivered"] = [
+                        out for out, _, st in results if st == "rejected"]
+                    session["tags"] = sorted(
+                        set(session.get("tags", [])) | {"envio-falhou"})
                 sessions[sender] = session
-            # Statuses (delivered/read) are logged, not answered.
+            # Statuses (delivered/read/failed) are logged, not answered.
+            # Falha de entrega (aceito pela API, não entregue) fica
+            # marcada na sessão para o operador — sem avançar fluxo.
             for st in value.get("statuses", []):
                 log_event("status", st.get("recipient_id"), st)
+                if st.get("status") == "failed":
+                    rid = st.get("recipient_id")
+                    if rid and rid in sessions:
+                        sess = sessions[rid]
+                        sess["delivery_failed"] = {
+                            "at": datetime.now(timezone.utc).isoformat(),
+                            "wamid": st.get("id"),
+                            "errors": st.get("errors")}
+                        sess["tags"] = sorted(
+                            set(sess.get("tags", [])) | {"envio-falhou"})
+                        sessions[rid] = sess
     save_sessions(sessions)
     _save_json(PROCESSED_FILE, processed[-500:])
-    return 200, {"processed": len(processed), "replies_sent": sent}
+    return 200, {"processed": len(processed), "replies_sent": sent,
+                 "replies_attempted": attempted,
+                 "replies_failed": failed}
 
 
 # ---------------------------------------------------------------- public pages

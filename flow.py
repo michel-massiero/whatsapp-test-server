@@ -55,6 +55,14 @@ from texts import (
     TEXTO_AGRADECIMENTO,
 )
 
+TEXTO_PENDENTE = (
+    "Sem problema. Deixei sua cotação pausada aqui, com os dados que "
+    "você já me passou — nada foi enviado ainda.\n\n"
+    "Quando tiver essa informação, é só tocar em Continuar cotação "
+    "ou escrever CONTINUAR que a gente retoma de onde parou. Se "
+    "preferir, posso passar sua conversa para o Michel."
+)
+
 BR_TZ = ZoneInfo("America/Sao_Paulo")
 BUSINESS_START = (8, 30)
 BUSINESS_END = (18, 0)
@@ -151,7 +159,8 @@ class Engine:
         self.now = now  # injectable datetime for tests
 
     # -- public entry -------------------------------------------------
-    def handle(self, session, text=None, interactive_id=None, sender_name=None):
+    def handle(self, session, text=None, interactive_id=None, sender_name=None,
+               media_type=None, media_id=None):
         """Returns (outbound_payloads, updated_session)."""
         out = []
         prev_last = session.get("last_message_at")
@@ -166,6 +175,28 @@ class Engine:
         elif session.get("paused"):
             return self._handle_paused(session, text, interactive_id)
 
+        # Mídia básica (Etapa 1.7): áudio/foto/PDF são reconhecidos,
+        # nunca tratados como vazio/inválido nem como analisados.
+        # Confirma recebimento, preserva cotação (branch/step/data) e
+        # encaminha ao Michel, que vê o arquivo na conversa.
+        if media_type in ("audio", "voice", "image", "document", "video"):
+            rotulo = {"audio": "seu áudio", "voice": "seu áudio",
+                      "image": "sua foto", "document": "seu documento",
+                      "video": "seu vídeo"}[media_type]
+            session.setdefault("midia_recebida", []).append(
+                {"tipo": media_type, "id": media_id})
+            session.update(state="paused", paused="michel",
+                           paused_at=session["last_message_at"])
+            session["tags"] = sorted(set(session.get("tags", []))
+                                     | {"midia-recebida",
+                                        "encaminhado-michel"})
+            return [text_msg(
+                f"Recebi {rotulo}, obrigado! 👍\n\n"
+                "Por aqui eu ainda não consigo ouvir nem ler arquivos, "
+                "então já passei sua conversa para o Michel, que vai "
+                "ver o que você enviou e te responder pessoalmente. "
+                "Se for urgente, pode escrever aqui também.")], session
+
         # Global shortcuts, valid in any state (doc §3 / §4).
         t = norm(text or "")
         if (interactive_id == "main_pessoal" or t in (
@@ -179,7 +210,22 @@ class Engine:
             session.update(state="idle", step=None, branch=None)
             return [main_list_msg(TEXTO_1)], session
 
+        # Urgência/venda têm precedência sobre cotação e menus
+        # (Etapa 1.2): acontecimento real vai para assistência/
+        # sinistro aprovado; hipotético ("se eu bater, cobre?") é
+        # dúvida; "vendi" é alteração/cancelamento, nunca cotação nova.
+        if not interactive_id and text:
+            routed = self._route_urgency_or_sale(session, text)
+            if routed is not None:
+                return routed
+
         state = session.get("state", "new")
+
+        # Botão antigo/incompatível (Etapa 1.1): clique de menu anterior
+        # nunca vira resposta de dado. Preserva a cotação e reapresenta
+        # a pergunta/etapa atual, sem contar como erro de entendimento.
+        if interactive_id and not self._interactive_expected(session, interactive_id):
+            return self._reask_current(session), session
 
         if state in ("new", "idle"):
             return self._handle_first(session, text, interactive_id, sender_name)
@@ -187,6 +233,8 @@ class Engine:
             return self._handle_ramo(session, text, interactive_id)
         if state == "awaiting_lgpd":
             return self._handle_lgpd(session, text, interactive_id)
+        if state == "quote_pending":
+            return self._handle_pending(session, text, interactive_id)
         if state == "collecting":
             return self._handle_collect(session, text, interactive_id)
         if state == "awaiting_summary":
@@ -209,6 +257,200 @@ class Engine:
             return self._handle_done(session, text, interactive_id,
                                      sender_name)
         return [main_list_msg(TEXTO_1)], session
+
+
+    # -- botões antigos / reapresentar etapa atual (Etapa 1.1) ----------
+    def _interactive_expected(self, session, iid):
+        state = session.get("state", "new")
+        step = session.get("step")
+        branch = session.get("branch")
+        if iid in ("main_pessoal", "ja_michel", "voltar_menu"):
+            return True  # atalhos globais aprovados
+        if state in ("new", "idle", "done"):
+            return iid.startswith("main_")
+        if state == "awaiting_ramo":
+            return iid.startswith("ramo_")
+        if state == "awaiting_lgpd":
+            return iid in ("lgpd_sim", "lgpd_nao")
+        if state == "collecting":
+            if iid == "vou_enviar_agora":
+                return True
+            if branch == "nautico":
+                if step == "inicio_nautico":
+                    return iid == "vamos_la_nautico"
+                if step == "fabricante":
+                    return iid in ("fab_seadoo", "fab_yamaha", "fab_outro")
+                return False
+            if branch == "auto":
+                expected = {
+                    "estado_civil": ("ec_casado", "ec_solteiro",
+                                     "ec_divorciado", "ec_viuvo"),
+                    "zero_km": ("zero_sim", "zero_nao"),
+                    "uso": ("uso_particular", "uso_trabalho", "uso_app"),
+                    "garagem": ("garagem_sim", "garagem_nao"),
+                    "condutores_18_25": ("cond1825_sim", "cond1825_nao"),
+                    "seguro_atual": ("seg_renovacao", "seg_novo"),
+                }
+                return iid in expected.get(step, ())
+            return False
+        if state == "quote_pending":
+            return iid in ("continuar_cotacao", "pending_michel")
+        if state == "awaiting_summary":
+            return iid in ("confirmar_enviar", "corrigir", "cancelar")
+        if state == "awaiting_indicacao":
+            return iid == "indicacao_pular"
+        if state == "duvida_menu":
+            return iid.startswith("duvida_")
+        if state == "duvida_resolveu":
+            return iid in ("outra_duvida", "quero_cotacao",
+                           "resolveu_sim", "falar_michel")
+        if state == "ja_sou_menu":
+            return iid.startswith("ja_")
+        return False
+
+    def _reask_current(self, session):
+        """Reapresenta a pergunta/etapa atual sem alterar dados, passo
+        nem contador de erros (botão antigo, dúvida no meio, mídia)."""
+        state = session.get("state", "new")
+        step = session.get("step")
+        branch = session.get("branch")
+        if state == "awaiting_ramo":
+            return [list_msg(TEXTO_2, "Ver seguros", RAMO_LIST)]
+        if state == "awaiting_lgpd":
+            return [buttons_msg(TEXTO_0_1, [
+                ("lgpd_sim", "Sim, continuar"),
+                ("lgpd_nao", "Não, obrigado")])]
+        if state == "collecting" and branch == "nautico":
+            if step == "inicio_nautico":
+                return [buttons_msg(TEXTO_3N, [
+                    ("vamos_la_nautico", "Vamos lá"),
+                    ("voltar_menu", "Voltar ao menu")])]
+            if step == "fabricante_outro":
+                return [text_msg(TEXTO_3N_2_OUTRO)]
+            out, _ = self._ask_nautico_next(session)
+            return out
+        if state == "collecting" and branch == "auto":
+            return self._ask_auto_step(session, step or "nome")
+        if state == "collecting":
+            intro = {"residencial": TEXTO_3R, "saude": TEXTO_3S,
+                     "vida": TEXTO_3V, "empresarial": TEXTO_3E,
+                     "outro": TEXTO_3O}.get(branch, TEXTO_1)
+            return [text_msg(intro)]
+        if state == "quote_pending":
+            return [buttons_msg(TEXTO_PENDENTE, [
+                ("continuar_cotacao", "Continuar cotação"),
+                ("pending_michel", "Falar com o Michel")])]
+        if state == "awaiting_summary":
+            out, _ = self._summary(session)
+            return out
+        if state == "awaiting_indicacao":
+            return [buttons_msg(TEXTO_INDICACAO, [
+                ("indicacao_pular", "Prefiro não dizer")])]
+        if state == "duvida_menu":
+            return [list_msg(TEXTO_4, "Ver dúvidas", DUVIDA_LIST)]
+        if state == "duvida_resolveu":
+            return [buttons_msg(TEXTO_4_8, [
+                ("outra_duvida", "Tenho outra dúvida"),
+                ("quero_cotacao", "Fazer cotação"),
+                ("voltar_menu", "Menu principal")])]
+        if state == "duvida_free":
+            return [text_msg(TEXTO_4_6)]
+        if state == "ja_sou_menu":
+            return [list_msg(TEXTO_5, "Escolher", JA_SOU_LIST)]
+        if state == "ja_sou_collect":
+            return [text_msg({"boleto": TEXTO_5_2,
+                              "renovacao": TEXTO_5_3}.get(step, TEXTO_5_5))]
+        if state == "awaiting_correction":
+            return [text_msg("Qual dado você quer corrigir? Escreva o "
+                             "nome do dado.")]
+        return [main_list_msg(TEXTO_1)]
+
+
+    def _route_urgency_or_sale(self, session, text):
+        """Returns (out, session) or None. Real event -> assistência/
+        sinistro aprovado (náutico: Michel, nunca 0800 Essor).
+        Hypothetical coverage question -> caminho de dúvida.
+        Sale -> alteração/cancelamento com o Michel; sale+purchase ->
+        substituição (nova cotação do ramo certo)."""
+        t = norm(text or "")
+        kind = _urgency_or_sale_kind(t)
+        if not kind:
+            return None
+        nautico = any(k in t for k in (
+            "jetski", "jet ski", "jet-ski", "lancha", "embarcacao",
+            "sea-doo", "seadoo", "nautico"))
+        if kind == "hipotetico":
+            session.update(state="duvida_free")
+            return self._handle_duvida_free(session, text, None)
+        if kind == "venda_compra":
+            # Substituição: cotação nova do bem comprado.
+            session.update(state="idle", step=None, branch=None, data={})
+            if nautico:
+                return self._start_nautico(session, text)
+            return self._start_auto(session, text)
+        if kind == "venda":
+            session["data"]["pedido"] = (text or "").strip()
+            session.update(state="paused", paused="michel",
+                           paused_at=session["last_message_at"])
+            session["tags"] = sorted(set(session.get("tags", []))
+                                     | {"venda-cancelamento",
+                                        "encaminhado-michel"})
+            return [text_msg(
+                "Entendi. Como você vendeu, isso é uma alteração ou "
+                "cancelamento do seguro — a gente trata direto com o "
+                "Michel, para não manter cobertura de um bem que não é "
+                "mais seu.\n\nJá passei sua conversa para ele aqui "
+                "mesmo. Se souber, já deixa escrito qual é o seguro e, "
+                "se tiver, o número da apólice.")], session
+        # kind == "urgencia"
+        session["data"]["pedido"] = (text or "").strip()
+        session.update(state="paused", paused="michel",
+                       paused_at=session["last_message_at"])
+        session["tags"] = sorted(set(session.get("tags", []))
+                                 | {"assistencia-sinistro",
+                                    "encaminhado-michel"})
+        if nautico:
+            return [text_msg(TEXTO_FAQ_NAUTICO_SINISTRO)], session
+        return [text_msg(TEXTO_5_1)], session
+
+
+    # -- cotação pendente (Etapa 1.3) ----------------------------------
+    def _pause_quote_pending(self, session):
+        session["pending"] = {"branch": session.get("branch"),
+                              "step": session.get("step")}
+        session.update(state="quote_pending")
+        session["tags"] = sorted(set(session.get("tags", []))
+                                 | {"cotacao-pendente"})
+        return [buttons_msg(TEXTO_PENDENTE, [
+            ("continuar_cotacao", "Continuar cotação"),
+            ("pending_michel", "Falar com o Michel")])], session
+
+    def _handle_pending(self, session, text, interactive_id):
+        t = norm(text or "")
+        if interactive_id == "pending_michel":
+            return self._to_michel(session)
+        if interactive_id == "continuar_cotacao" or t in (
+                "continuar", "continuar cotacao", "voltei", "pronto"):
+            pend = session.pop("pending", {}) or {}
+            session.update(state="collecting",
+                           branch=pend.get("branch") or session.get("branch"),
+                           step=pend.get("step") or session.get("step"))
+            session["tags"] = [x for x in session.get("tags", [])
+                               if x != "cotacao-pendente"]
+            return self._reask_current(session), session
+        if not text or _is_deferral(t) or _is_greeting_text(t):
+            # Retorno sem o dado: oferece continuidade, sem lembrete
+            # automático e sem perder o que já foi coletado.
+            return self._reask_current(session), session
+        # Cliente voltou já com a informação: retoma e processa a
+        # resposta no passo pendente.
+        pend = session.pop("pending", {}) or {}
+        session.update(state="collecting",
+                       branch=pend.get("branch") or session.get("branch"),
+                       step=pend.get("step") or session.get("step"))
+        session["tags"] = [x for x in session.get("tags", [])
+                           if x != "cotacao-pendente"]
+        return self._handle_collect(session, text, interactive_id)
 
     def _handle_done(self, session, text, interactive_id, sender_name):
         """After a finished attendance (Michel, 2026-12-11): a simple
@@ -416,7 +658,10 @@ class Engine:
         ])], session
 
     def _start_auto(self, session, text=None):
-        session.update(state="collecting", branch="auto", data={})
+        # Dados já informados na 1ª mensagem são aproveitados, mas só
+        # usados depois da LGPD (recusa limpa tudo — _handle_lgpd).
+        session.update(state="collecting", branch="auto",
+                       data=_extract_auto(text))
         # Nome dado logo na primeira mensagem: guarda-o já; a pergunta
         # do nome é saltada depois da LGPD.
         name = _extract_name_from_greeting(text)
@@ -451,7 +696,10 @@ class Engine:
     def _handle_lgpd(self, session, text, interactive_id):
         t = norm(text or "")
         if interactive_id == "lgpd_nao" or t in ("nao", "nao, obrigado"):
-            session.update(state="done", lgpd_pending=None)
+            # Sem consentimento, nada do que foi dito antes é guardado.
+            session.update(state="done", lgpd_pending=None, data={},
+                           pending=None)
+            session.pop("pending", None)
             return [text_msg(TEXTO_10_1)], session
         if interactive_id == "lgpd_sim" or t in ("sim", "sim, continuar"):
             session["lgpd_done"] = True
@@ -462,13 +710,9 @@ class Engine:
                 session.update(state="collecting")
                 return self._ask_nautico_next(session)
             if branch == "auto":
-                # Nome já dado na primeira mensagem: salta a pergunta
-                # do nome e vai direto ao CPF.
-                if session["data"].get("nome"):
-                    session.update(state="collecting", step="cpf")
-                    return [text_msg(TEXTO_3A_2)], session
-                session.update(state="collecting", step="nome")
-                return [text_msg(TEXTO_3A_1)], session
+                # Pergunta só o que falta, na ordem aprovada.
+                session.update(state="collecting")
+                return self._ask_auto_next(session), session
             if branch in ("residencial", "saude", "vida", "empresarial"):
                 intro = {"residencial": TEXTO_3R, "saude": TEXTO_3S,
                          "vida": TEXTO_3V, "empresarial": TEXTO_3E}[branch]
@@ -482,7 +726,41 @@ class Engine:
 
     # -- collection ----------------------------------------------------
     def _handle_collect(self, session, text, interactive_id):
+        # "Não sei / confirmo depois" nunca vira dado (Etapa 1.3),
+        # exceto modelo do jetski (regra aprovada: fica registrado).
+        if not interactive_id and text and _is_deferral(norm(text)):
+            if not (session.get("branch") == "nautico"
+                    and session.get("step") == "modelo"):
+                return self._pause_quote_pending(session)
         branch = session.get("branch")
+        if not interactive_id and text and branch in ("nautico", "auto"):
+            # Vários dados numa mensagem só: aproveita os campos ainda
+            # vazios (sem suposição, sem sobrescrever o já coletado).
+            extra = (_extract_nautico(text) if branch == "nautico"
+                     else _extract_auto(text))
+            for k, v in extra.items():
+                session["data"].setdefault(k, v)
+        if branch == "nautico" and not interactive_id and text:
+            # Dúvida durante a cotação (Etapa 1.4): responde com a base
+            # Essor aprovada e retoma a pergunta exata, sem contar como
+            # falha de entendimento e sem perder dados/progresso.
+            faq = _faq_nautico(norm(text), contexto_nautico=True)
+            is_question = ("?" in text or bool(re.search(
+                r"\b(como|qual|o que|por ?que|me explica|explica|"
+                r"duvida|antes)\b", norm(text))))
+            if faq and faq != "sinistro" and is_question:
+                return [text_msg(faq)] + self._reask_current(session), session
+            if is_question and not faq:
+                # Fora da base: encaminhamento humano existente,
+                # preservando branch/step/data para o Michel continuar.
+                session["data"]["duvida"] = text.strip()
+                session.update(state="paused", paused="michel",
+                               paused_at=session["last_message_at"])
+                session["tags"] = sorted(set(session.get("tags", []))
+                                         | {"encaminhado-michel",
+                                            "duvida-durante-cotacao"})
+                return [buttons_msg(TEXTO_4_7, [
+                    ("aguardar_michel", "Aguardar o Michel")])], session
         if branch == "nautico":
             return self._collect_nautico(session, text, interactive_id)
         if branch == "auto":
@@ -545,6 +823,10 @@ class Engine:
             # "Meu nome é João Silva" (no greeting): store the name,
             # not the whole sentence.
             name = _extract_name_from_greeting(raw) or raw
+            if "," in name:
+                first = name.split(",")[0].strip()
+                if 2 <= len(first.split()) <= 4:
+                    name = first
             if len(name.split()) >= 2:
                 d["nome"] = name
                 session["first_name"] = first_name(name)
@@ -640,6 +922,10 @@ class Engine:
             # "Meu nome é João Silva" (no greeting): store the name,
             # not the whole sentence.
             name = _extract_name_from_greeting(raw) or raw
+            if "," in name:
+                first = name.split(",")[0].strip()
+                if 2 <= len(first.split()) <= 4:
+                    name = first
             if len(name.split()) >= 2:
                 d["nome"] = name
                 session["first_name"] = first_name(name)
@@ -689,11 +975,7 @@ class Engine:
                 back = self._maybe_back_to_summary(session)
                 if back:
                     return back, session
-                nxt = {"marca": "modelo_carro",
-                       "modelo_carro": "ano_carro",
-                       "ano_carro": "zero_km"}[step]
-                session["step"] = nxt
-                return self._ask_auto_step(session, nxt), session
+                return self._ask_auto_next(session), session
             return self._missing(session, "marca, modelo e ano do carro",
                                  "Ex.: Toyota Corolla 2022")
         elif step == "zero_km":
@@ -710,8 +992,7 @@ class Engine:
             back = self._maybe_back_to_summary(session)
             if back:
                 return back, session
-            session["step"] = "uso"
-            return self._ask_auto_step(session, "uso"), session
+            return self._ask_auto_next(session), session
         elif step == "uf_nf":
             uf = (raw or "").strip().upper()
             if uf in _UFS:
@@ -720,8 +1001,7 @@ class Engine:
                 back = self._maybe_back_to_summary(session)
                 if back:
                     return back, session
-                session["step"] = "uso"
-                return self._ask_auto_step(session, "uso"), session
+                return self._ask_auto_next(session), session
             return self._not_understood(session, TEXTO_3A_UF_NF)
         elif step == "uso":
             mapping = {"uso_particular": "Particular",
@@ -733,10 +1013,7 @@ class Engine:
                 back = self._maybe_back_to_summary(session)
                 if back:
                     return back, session
-                session["step"] = "garagem"
-                return [buttons_msg(
-                    "O carro fica em garagem fechada à noite?", [
-                        ("garagem_sim", "Sim"), ("garagem_nao", "Não")])], session
+                return self._ask_auto_next(session), session
             return self._not_understood(session, TEXTO_3A_6)
         elif step == "garagem":
             if interactive_id in ("garagem_sim", "garagem_nao") or norm(raw) in ("sim", "nao"):
@@ -744,8 +1021,7 @@ class Engine:
                 back = self._maybe_back_to_summary(session)
                 if back:
                     return back, session
-                session["step"] = "condutores_18_25"
-                return self._ask_auto_step(session, "condutores_18_25"), session
+                return self._ask_auto_next(session), session
             return self._not_understood(session, TEXTO_3A_7)
         elif step == "condutores_18_25":
             val = _parse_sim_nao(interactive_id, raw, "cond1825")
@@ -765,17 +1041,12 @@ class Engine:
             session["step"] = "nome"
             return [text_msg(TEXTO_3A_1)], session
 
-        # advance to next step
-        idx = steps.index(step) if step in steps else -1
-        nxt = steps[idx + 1] if idx + 1 < len(steps) else None
+        # advance to next missing step (approved order preserved)
         session["errors"] = 0
-        if nxt is None:
-            return self._summary(session)
         back = self._maybe_back_to_summary(session)
         if back:
             return back, session
-        session["step"] = nxt
-        return self._ask_auto_step(session, nxt), session
+        return self._ask_auto_next(session), session
 
     def _collect_other(self, session, text, interactive_id):
         branch = session.get("branch")
@@ -967,6 +1238,31 @@ class Engine:
                    "modelo_carro": "Qual é o modelo completo do carro?",
                    "ano_carro": "Qual é o ano / modelo do carro?"}
         return [text_msg(prompts.get(step, TEXTO_3A_1))]
+
+
+    def _ask_auto_next(self, session):
+        """Próxima pergunta auto faltante, na ordem aprovada do
+        questionário (dados já informados não são reperguntados)."""
+        d = session["data"]
+        order = ["nome", "cpf", "nascimento", "estado_civil", "cep",
+                 "placa", "zero_km", "uso", "garagem",
+                 "condutores_18_25", "seguro_atual"]
+        for key in order:
+            if key == "placa" and d.get("placa") == "SEM PLACA":
+                for sub in ("marca", "modelo_carro", "ano_carro"):
+                    if not d.get(sub):
+                        session["step"] = sub
+                        return self._ask_auto_step(session, sub)
+                continue
+            if not d.get(key):
+                session["step"] = key
+                return self._ask_auto_step(session, key)
+            if key == "zero_km" and d.get("zero_km") == "Sim" \
+                    and not d.get("uf_nf"):
+                session["step"] = "uf_nf"
+                return self._ask_auto_step(session, "uf_nf")
+        out, _ = self._summary(session)
+        return out
 
     def _maybe_back_to_summary(self, session):
         """During a correction, return to the updated summary as soon as
@@ -1448,23 +1744,137 @@ def _detect_branch(t):
 
 
 def _extract_nautico(text):
-    """Pull fabricante/modelo already given in the first message."""
+    """Dados náuticos já informados em texto livre: fabricante, modelo,
+    ano, valor e pernoite (Etapa 1.5). Só padrões inequívocos — sem
+    suposição; ambiguidade continua sendo perguntada."""
     d = {}
-    t = norm(text or "")
+    raw = text or ""
+    t = norm(raw)
     if "sea-doo" in t or "seadoo" in t or "sea doo" in t:
         d["fabricante"] = "Sea-Doo"
     elif "yamaha" in t:
         d["fabricante"] = "Yamaha"
-    m = re.search(r"\b(gtx|gti|rxp[-\s]?x|fish pro|spark|wake)\s?(\d{3})?\b",
-                  t)
+    m = re.search(r"\b(gtx|gti|rxp[-\s]?x|fish pro|spark|wake)\s?(\d{3})?\b", t)
     if m:
         model = m.group(0).strip().upper().replace(" ", "")
         model = re.sub(r"(GTX|GTI|RXP-X|RXPX)", r"\1 ", model).strip()
         d["modelo"] = model
+    # Ano: "ano 2025" ou ano solto plausível que não seja valor.
+    m = re.search(r"\bano\s*(?:de\s*fabrica\w*\s*)?(19\d\d|20\d\d)\b", t)
+    if not m:
+        years = [y for y in re.findall(r"\b(19\d\d|20[0-2]\d)\b", t)
+                 if 1990 <= int(y) <= datetime.now(BR_TZ).year + 1]
+        if len(years) == 1:
+            m = re.search(r"\b(" + years[0] + r")\b", t)
+    if m:
+        d["ano"] = m.group(1)
+    # Valor: "paguei 95 mil", "valor de R$ 95.000", "custou 95 mil".
+    m = re.search(
+        r"(?:paguei|comprei por|custou|valor(?:\s+de|\s+pago)?|preco)"
+        r"[^0-9]{0,12}(r\$\s*)?([0-9][0-9.,]*)\s*(mil)?", t)
+    if m:
+        val = _parse_valor(m.group(2) + (" mil" if m.group(3) else ""))
+        if val and val >= 1000:
+            d["valor"] = f"{val:,}".replace(",", ".")
+    # Pernoite: CEP formatado ou nome da marina capitalizado.
+    m = re.search(r"\b(\d{5})-(\d{3})\b", raw)
+    if m:
+        d["pernoite"] = f"CEP {m.group(1)}-{m.group(2)}"
+    else:
+        m = re.search(r"\b[Mm]arina\s+([A-ZÀ-Ú][\wÀ-ú]*"
+                      r"(?:\s+[A-ZÀ-Ú][\wÀ-ú]*)*)", raw)
+        if m:
+            d["pernoite"] = "Marina " + m.group(1).strip()
     return d
 
 
-def _faq_nautico(t):
+def _extract_auto(text):
+    """Dados auto já informados em texto livre (Etapa 1.5): CPF válido,
+    placa, nascimento, CEP rotulado, estado civil e zero km explícito.
+    Só padrões inequívocos; a ordem das perguntas faltantes não muda."""
+    d = {}
+    raw = text or ""
+    t = norm(raw)
+    for cand in re.findall(r"\b\d{3}\.?\d{3}\.?\d{3}-?\d{2}\b", raw):
+        digits = re.sub(r"[^\d]", "", cand)
+        if _valid_cpf(digits):
+            d["cpf"] = digits
+            break
+    m = re.search(r"\b([A-Za-z]{3})[- ]?(\d[A-Za-z]\d{2}|\d{4})\b", raw)
+    if m and m.group(1).upper() not in ("CEP", "CPF"):
+        d["placa"] = (m.group(1) + m.group(2)).upper()
+    m = re.search(r"\b(\d{2}/\d{2}/\d{4})\b", raw)
+    if m:
+        d["nascimento"] = m.group(1)
+    m = re.search(r"\bcep\b[^0-9]{0,10}(\d{5})-?(\d{3})\b", t)
+    if m:
+        d["cep"] = m.group(1) + m.group(2)
+    ec = _parse_estado_civil(None, raw)
+    if ec and re.search(r"\b(casad|solteir|divorciad|separad|viuv)", t):
+        d["estado_civil"] = ec
+    if "zero km" in t or "0 km" in t:
+        d["zero_km"] = "Sim"
+    return d
+
+
+def _urgency_or_sale_kind(t):
+    """Classifica urgência real × hipotético × venda (Etapa 1.2).
+    `t` normalizado. Retorna 'urgencia', 'hipotetico', 'venda',
+    'venda_compra' ou None."""
+    if not t:
+        return None
+    hypothetical = bool(re.search(
+        r"\bse\b.*\b(bater|acontecer|roubar|furtar|vender|quebrar)\b", t)
+        or re.search(r"\b(caso|hipoteticamente)\b", t)
+        or ("cobre" in t and not re.search(
+            r"\b(bati|bateram|roubaram|furtaram|afundou|naufragou)\b", t)))
+    sold = bool(re.search(
+        r"\bvendi\b.*\b(carro|jetski|jet ski|moto|lancha|veiculo|"
+        r"embarcacao)\b", t))
+    bought = bool(re.search(
+        r"\b(comprei|troquei)\b.*\b(outro|outra|novo|nova|carro|"
+        r"jetski|jet ski|moto|lancha)\b", t))
+    if sold and hypothetical:
+        return "hipotetico"
+    if sold and bought:
+        return "venda_compra"
+    if sold:
+        return "venda"
+    real_event = bool(re.search(
+        r"\b(bati|bateram|roubaram|furtaram|afundou|naufragou|"
+        r"pegou fogo|capotou|colidi)\b", t)
+        or re.search(r"\b(meu|minha)\b.*\b(foi roubad|foi furtad)", t)
+        or re.search(r"\b(tive|sofr\w*|aconteceu)\b.*\bacidente\b", t)
+        or re.search(r"\bpreciso\b.*\b(guincho|reboque|assistencia)\b", t)
+        or re.search(r"\b(abrir|acionar|comunicar)\b.*\bsinistro\b", t))
+    if real_event and not hypothetical:
+        return "urgencia"
+    if hypothetical and any(k in t for k in (
+            "bater", "roubo", "roubar", "furtar", "acidente", "sinistro",
+            "vender", "guincho")):
+        return "hipotetico"
+    return None
+
+
+def _is_deferral(t):
+    """Cliente não tem o dado agora (Etapa 1.3): a frase nunca pode
+    ser gravada como nome/modelo/pernoite/etc. `t` normalizado."""
+    if not t:
+        return False
+    patterns = (
+        r"^nao sei\b", r"\bnao sei\b.*\b(cep|documento|modelo|placa|"
+        r"valor|ano|nome|cpf|marina)\b",
+        r"\bnao tenho\b.*\b(documento|comigo|agora|cep|placa)\b",
+        r"\bnao estou com\b", r"\bvou confirmar\b",
+        r"\bconfirmo depois\b", r"\bte mando\b.*\b(amanha|depois)\b",
+        r"\bmando depois\b", r"\bdepois eu mando\b",
+        r"\bnao lembro\b", r"\bpreciso confirmar\b",
+        r"\bvou ver\b.*\b(te falo|depois)\b",
+        r"\bagora nao consigo\b", r"\bnao tenho essa informacao\b",
+    )
+    return any(re.search(p, t) for p in patterns)
+
+def _faq_nautico(t, contexto_nautico=False):
     """Dúvida náutica/Essor validada pelo Michel (2026-12-11) -> texto
     da resposta, "sinistro" (encaminhar ao Michel) ou None (fora do
     FAQ: encaminhar sem inventar). `t` já normalizado (sem acentos).
@@ -1473,7 +1883,7 @@ def _faq_nautico(t):
     (boleto, vistoria, assistência) para não responder errado a uma
     dúvida de carro.
     """
-    nautico = any(k in t for k in (
+    nautico = contexto_nautico or any(k in t for k in (
         "jetski", "jet ski", "jet-ski", "nautico", "essor",
         "embarcacao", "sea-doo", "seadoo", "lancha"))
     # Sinistro já acontecido: sempre o Michel, nunca o 0800 da Essor.
