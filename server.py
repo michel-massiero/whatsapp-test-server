@@ -301,7 +301,7 @@ def main():
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nStopping.")
+        print("\nStopping.", flush=True)
 
 
 if __name__ == "__main__":
