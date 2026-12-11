@@ -1167,9 +1167,16 @@ def _extract_indicacao(text):
 
 
 def _is_greeting_only(t):
+    # A greeting, with nothing else in it — including a name attached
+    # ("bom dia michel", "oi michel", "boa tarde, tudo bem?") or a
+    # self-introduction ("boa tarde, meu nome é João Silva"). Intent
+    # words (quote, dúvida, já sou cliente, pessoal) are checked before
+    # this in _handle_first, so a greeting that also carries an intent
+    # never reaches here.
     return t in ("oi", "ola", "bom dia", "boa tarde", "boa noite", "hey",
                  "me indicaram seu contato", "me indicaram", "indicacao",
-                 "oi, tudo bem", "ola, tudo bem") or t.startswith("me indicaram")
+                 "oi, tudo bem", "ola, tudo bem") or t.startswith("me indicaram") \
+        or _is_greeting_text(t)
 
 
 def _is_quote_intent(t):
