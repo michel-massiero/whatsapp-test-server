@@ -649,6 +649,7 @@ class Handler(BaseHTTPRequestHandler):
                 s: {"state": v.get("state"), "branch": v.get("branch"),
                     "tags": v.get("tags"), "paused": v.get("paused"),
                     "indicacao": v.get("indicacao"),
+                    "duvidas_pendentes": v.get("duvidas_pendentes", []),
                     "data": v.get("data"), "last_message_at": v.get("last_message_at")}
                 for s, v in sessions.items()
             }

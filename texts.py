@@ -141,9 +141,17 @@ TEXTO_3S = (
     "1) Seu nome completo\n"
     "2) Sua idade\n"
     "3) Cidade onde você mora\n"
-    "4) Quantas pessoas entrariam no plano (só você, casal, família)?\n"
+    "4) Quantas pessoas entrariam no plano (só você, casal, família)? "
+    "Me passa a idade de cada uma "
+    "(ex.: eu 43, esposa 40, filhos 7 e 5)\n"
     "5) É para pessoa física ou pela empresa / CNPJ?\n\n"
     "Pode responder tudo numa mensagem só, nessa ordem."
+)
+TEXTO_3S_IDADES = (
+    "Para fechar a cotação de saúde, preciso da idade de todas as "
+    "pessoas que vão entrar no plano. Pode me passar?\n\n"
+    "Ex.: eu 43, esposa 40, filhos 7 e 5 — ou só as idades "
+    "separadas por vírgula: 43, 40, 7, 5."
 )
 TEXTO_3V = (
     "Perfeito, seguro de vida.\n\n"

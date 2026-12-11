@@ -41,7 +41,7 @@ from texts import (
     TEXTO_3A, TEXTO_3A_1, TEXTO_3A_2, TEXTO_3A_3, TEXTO_3A_4, TEXTO_3A_5,
     TEXTO_3A_6, TEXTO_3A_7, TEXTO_3A_ESTADO_CIVIL, TEXTO_3A_ZERO_KM,
     TEXTO_3A_UF_NF, TEXTO_3A_COND_18_25,
-    TEXTO_3R, TEXTO_3S, TEXTO_3V, TEXTO_3E, TEXTO_3O,
+    TEXTO_3R, TEXTO_3S, TEXTO_3S_IDADES, TEXTO_3V, TEXTO_3E, TEXTO_3O,
     TEXTO_4, TEXTO_4_1, TEXTO_4_3, TEXTO_4_6, TEXTO_4_7, TEXTO_4_8,
     TEXTO_FAQ_NAUTICO_APRESENTACAO, TEXTO_FAQ_NAUTICO_TRANSPORTE,
     TEXTO_FAQ_NAUTICO_FURTO_SIMPLES, TEXTO_FAQ_NAUTICO_ASSISTENCIA,
@@ -148,6 +148,7 @@ def new_session(sender):
         "paused_at": None,
         "last_message_at": None,
         "first_name": None,
+        "duvidas_pendentes": [],  # dúvidas registradas durante a cotação
         "known_message_ids": [],  # wamids seen/sent (status-reply check)
     }
 
@@ -332,6 +333,8 @@ class Engine:
         if state == "collecting" and branch == "auto":
             return self._ask_auto_step(session, step or "nome")
         if state == "collecting":
+            if branch == "saude" and step == "idades_saude":
+                return [text_msg(TEXTO_3S_IDADES)]
             intro = {"residencial": TEXTO_3R, "saude": TEXTO_3S,
                      "vida": TEXTO_3V, "empresarial": TEXTO_3E,
                      "outro": TEXTO_3O}.get(branch, TEXTO_1)
@@ -380,6 +383,11 @@ class Engine:
             "jetski", "jet ski", "jet-ski", "lancha", "embarcacao",
             "sea-doo", "seadoo", "nautico"))
         if kind == "hipotetico":
+            if session.get("state") in ("collecting", "awaiting_summary",
+                                        "awaiting_indicacao"):
+                # Dúvida durante a cotação (Michel, 2026-12-11):
+                # registra e continua a coleta, sem interromper.
+                return self._register_doubt(session, text)
             session.update(state="duvida_free")
             return self._handle_duvida_free(session, text, None)
         if kind == "venda_compra":
@@ -570,7 +578,7 @@ class Engine:
         if branch == "auto":
             return self._start_auto(session, text)
         if branch in ("residencial", "saude", "vida", "empresarial", "outro"):
-            return self._start_other_branch(session, branch)
+            return self._start_other_branch(session, branch, text)
         return [list_msg(TEXTO_2, "Ver seguros", RAMO_LIST)], session
 
     def _start_quote(self, session, text):
@@ -581,7 +589,7 @@ class Engine:
         if branch == "auto":
             return self._start_auto(session, text)
         if branch in ("residencial", "saude", "vida", "empresarial", "outro"):
-            return self._start_other_branch(session, branch)
+            return self._start_other_branch(session, branch, text)
         # Branch not clear yet: Texto 2 + 7-option list.
         session.update(state="awaiting_ramo")
         return [list_msg(TEXTO_2, "Ver seguros", RAMO_LIST)], session
@@ -675,8 +683,15 @@ class Engine:
             ("lgpd_nao", "Não, obrigado"),
         ])], session
 
-    def _start_other_branch(self, session, branch):
-        session.update(state="collecting", branch=branch, data={})
+    def _start_other_branch(self, session, branch, text=None):
+        # Saúde: idades já informadas na 1ª mensagem são aproveitadas,
+        # mas só usadas depois da LGPD (recusa limpa tudo).
+        data = {}
+        if branch == "saude":
+            idades = _parse_idades_saude(text)
+            if idades:
+                data["idades"] = idades
+        session.update(state="collecting", branch=branch, data=data)
         intro = {"residencial": TEXTO_3R, "saude": TEXTO_3S,
                  "vida": TEXTO_3V, "empresarial": TEXTO_3E,
                  "outro": TEXTO_3O}[branch]
@@ -740,32 +755,35 @@ class Engine:
                      else _extract_auto(text))
             for k, v in extra.items():
                 session["data"].setdefault(k, v)
-        if branch == "nautico" and not interactive_id and text:
-            # Dúvida durante a cotação (Etapa 1.4): responde com a base
-            # Essor aprovada e retoma a pergunta exata, sem contar como
-            # falha de entendimento e sem perder dados/progresso.
-            faq = _faq_nautico(norm(text), contexto_nautico=True)
-            is_question = ("?" in text or bool(re.search(
-                r"\b(como|qual|o que|por ?que|me explica|explica|"
-                r"duvida|antes)\b", norm(text))))
-            if faq and faq != "sinistro" and is_question:
-                return [text_msg(faq)] + self._reask_current(session), session
-            if is_question and not faq:
-                # Fora da base: encaminhamento humano existente,
-                # preservando branch/step/data para o Michel continuar.
-                session["data"]["duvida"] = text.strip()
-                session.update(state="paused", paused="michel",
-                               paused_at=session["last_message_at"])
-                session["tags"] = sorted(set(session.get("tags", []))
-                                         | {"encaminhado-michel",
-                                            "duvida-durante-cotacao"})
-                return [buttons_msg(TEXTO_4_7, [
-                    ("aguardar_michel", "Aguardar o Michel")])], session
+        if not interactive_id and text and _is_doubt_during_quote(text):
+            # Dúvida durante a cotação (Michel, 2026-12-11, substitui
+            # Etapa 1.4): NÃO responde na hora nem transfere ao Michel.
+            # Registra, avisa brevemente e continua a coleta na
+            # pergunta atual — agilidade comercial, estrutura intacta.
+            # Urgência/sinistro real já foi roteado antes (regra
+            # aprovada) e nunca cai aqui. Não conta como falha de
+            # entendimento nem perde dados/progresso.
+            return self._register_doubt(session, text)
         if branch == "nautico":
             return self._collect_nautico(session, text, interactive_id)
         if branch == "auto":
             return self._collect_auto(session, text, interactive_id)
         return self._collect_other(session, text, interactive_id)
+
+    def _register_doubt(self, session, text):
+        """Registra dúvida feita durante a cotação e continua a coleta.
+        As dúvidas ficam em session["duvidas_pendentes"] (visíveis no
+        lead/sessão) e são citadas no fechamento após a confirmação.
+        Se a cotação for cancelada ou ficar pendente, a lista NÃO é
+        apagada: permanece na sessão para o Michel ver, sem envio
+        externo automático."""
+        session.setdefault("duvidas_pendentes", []).append(text.strip())
+        session["tags"] = sorted(set(session.get("tags", []))
+                                 | {"duvida-registrada"})
+        ack = ("Anotado! 📝 Registrei sua dúvida e o Michel te "
+               "esclarece junto com a apresentação do seguro. "
+               "Vamos continuar rapidinho:")
+        return [text_msg(ack)] + self._reask_current(session), session
 
     def _collect_nautico(self, session, text, interactive_id):
         step = session.get("step")
@@ -1062,9 +1080,32 @@ class Engine:
                     "Obrigado! Já passei sua solicitação para a nossa equipe, "
                     "que vai te responder por aqui.")], session
             return self._not_understood(session, TEXTO_3O)
+        if branch == "saude" and session.get("step") == "idades_saude":
+            idades = _parse_idades_saude(raw, dedicated=True)
+            if idades:
+                session["data"]["idades"] = idades
+                session["errors"] = 0
+                return self._summary(session)
+            return [text_msg(
+                "Não consegui identificar as idades. Me passa a idade "
+                "de cada pessoa que vai entrar no plano, por favor.\n\n"
+                "Ex.: eu 43, esposa 40, filhos 7 e 5 — ou 43, 40, 7, 5."
+            )], session
         if raw:
             session["data"]["resposta"] = raw
             session["data"]["campos"] = raw
+            if branch == "saude":
+                # Idade de TODAS as pessoas do plano (Michel,
+                # 2026-12-11): aproveita as já informadas (1ª
+                # mensagem ou checklist); faltando, pergunta só
+                # isso, sem alongar o restante do questionário.
+                idades = _parse_idades_saude(raw)
+                if idades:
+                    session["data"]["idades"] = idades
+                elif not session["data"].get("idades"):
+                    session.update(state="collecting",
+                                   step="idades_saude")
+                    return [text_msg(TEXTO_3S_IDADES)], session
             return self._summary(session)
         return self._not_understood(session, {
             "residencial": TEXTO_3R, "saude": TEXTO_3S,
@@ -1100,6 +1141,11 @@ class Engine:
                      d.get("condutores_18_25")),
                     ("Seguro atual", d.get("seguro_atual")),
                 ] if v)
+        elif branch == "saude":
+            linhas = f"• Dados informados: {d.get('resposta', '')}"
+            if d.get("idades"):
+                linhas += ("\n• Idades de todos no plano: "
+                           + ", ".join(str(i) for i in d["idades"]))
         else:
             linhas = f"• Dados informados: {d.get('resposta', '')}"
         session.update(state="awaiting_summary", step=None)
@@ -1113,6 +1159,8 @@ class Engine:
         ])], session
 
     def _handle_summary(self, session, text, interactive_id):
+        if not interactive_id and text and _is_doubt_during_quote(text):
+            return self._register_doubt(session, text)
         if interactive_id == "confirmar_enviar" or norm(text or "") in (
                 "confirmar", "confirmar e enviar"):
             # Quote confirmed. Before closing, ask once who referred the
@@ -1144,10 +1192,29 @@ class Engine:
         session["tags"] = sorted(set(session.get("tags", []))
                                  | {"cotacao-solicitada"})
         # Inside business hours -> Texto 10, outside -> Texto 10F.
-        return [text_msg(TEXTO_10 if in_business_hours(self.now)
-                         else TEXTO_10F)], session
+        # Textos aprovados intactos; dúvidas registradas durante a
+        # cotação são acrescentadas depois, nunca substituindo.
+        out = [text_msg(TEXTO_10 if in_business_hours(self.now)
+                        else TEXTO_10F)]
+        duvidas = session.get("duvidas_pendentes") or []
+        if duvidas:
+            if len(duvidas) == 1:
+                out.append(text_msg(
+                    "Pronto! Já temos todas as informações para preparar "
+                    "sua cotação. Registrei também sua dúvida e vou "
+                    "encaminhá-la ao Michel, para que ele possa te "
+                    "esclarecer junto com a apresentação do seguro."))
+            else:
+                out.append(text_msg(
+                    "Pronto! Já temos todas as informações para preparar "
+                    "sua cotação. Registrei também suas dúvidas e vou "
+                    "encaminhá-las ao Michel, para que ele possa te "
+                    "esclarecer junto com a apresentação do seguro."))
+        return out, session
 
     def _handle_indicacao(self, session, text, interactive_id):
+        if not interactive_id and text and _is_doubt_during_quote(text):
+            return self._register_doubt(session, text)
         raw = (text or "").strip()
         if interactive_id == "indicacao_pular" or norm(raw) in (
                 "pular", "prefiro nao dizer", "nao dizer", "nao sei"):
@@ -1164,11 +1231,18 @@ class Engine:
         raw = norm(text or "")
         d = session["data"]
         branch = session.get("branch")
+        # Saúde: corrigir as idades re-pergunta só esse dado, sem
+        # repetir o checklist inteiro.
+        if branch == "saude" and "idade" in raw:
+            d.pop("idades", None)
+            session.update(state="collecting", step="idades_saude")
+            return [text_msg(TEXTO_3S_IDADES)], session
         # Other branches collect a single free-text answer: any correction
         # re-asks the whole checklist (the "datum" is the whole answer).
         if branch in ("residencial", "saude", "vida", "empresarial"):
             d.pop("resposta", None)
             d.pop("campos", None)
+            d.pop("idades", None)
             session.update(state="collecting", step="dados")
             intro = {"residencial": TEXTO_3R, "saude": TEXTO_3S,
                      "vida": TEXTO_3V, "empresarial": TEXTO_3E}[branch]
@@ -1713,6 +1787,7 @@ def _is_quote_intent(t):
         "quanto custa", "quanto fica",
         "sea-doo", "seadoo", "jetski", "jet ski", "embarcacao",
         "seguro auto", "seguro residencial", "seguro de saude",
+        "plano de saude",
         "seguro de vida", "seguro empresarial"))
 
 
@@ -1817,6 +1892,107 @@ def _extract_auto(text):
     return d
 
 
+def _parse_idades_saude(text, dedicated=False):
+    """Idades de TODAS as pessoas do plano de saúde (Michel,
+    2026-12-11). Aceita lista rotulada ("eu 43, esposa 40, filhos
+    7 e 5"), lista explícita ("idades: 43, 40, 7, 5") e, na
+    pergunta dedicada, idades separadas por vírgula. Valida
+    0-120 e completude pelo nº de pessoas declarado (casal=2,
+    "4 pessoas", só eu/individual=1; família sem todas as idades
+    retorna None para o robô perguntar só isso). Sem suposição:
+    número solto no checklist não vira idade de todo mundo."""
+    t = norm(text or "")
+    if not t:
+        return None
+
+    def valid(ages):
+        return (bool(ages) and len(ages) <= 20
+                and all(0 <= a <= 120 for a in ages))
+
+    def expected():
+        m = re.search(r"\b(\d{1,2})\s+pessoas?\b", t)
+        if m:
+            return int(m.group(1))
+        if re.search(r"\bcasal\b", t):
+            return 2
+        if re.search(r"\b(so eu|somente eu|individual|so para mim|"
+                     r"apenas eu|1 pessoa)\b", t):
+            return 1
+        return None
+
+    def complete(ages):
+        if not valid(ages):
+            return None
+        exp = expected()
+        if exp is not None and len(ages) < exp:
+            return None
+        # Família/cônjuge/filhos mencionados mas só uma idade:
+        # falta gente — pergunta dedicada em vez de assumir.
+        if len(ages) == 1 and re.search(
+                r"\b(familia|casal|esposa|marido|conjuge|filhos?|"
+                r"filhas?|dependentes?)\b", t) and exp != 1:
+            return None
+        return ages
+
+    # Lista explícita: "idades: 43, 40, 7, 5" / "idade de cada um: ..."
+    m = re.search(r"\bidades?\b[^0-9]{0,20}((?:\d{1,3}[\s,;e]+)+\d{1,3}|\d{1,3})", t)
+    if m and ("," in m.group(1) or " e " in m.group(1)
+              or dedicated or expected() == 1):
+        ages = [int(n) for n in re.findall(r"\d{1,3}", m.group(1))]
+        # Não capturar o nº de pessoas como idade ("idades de 4 pessoas")
+        if ages and re.search(r"\b" + str(ages[0]) + r"\s+pessoas?\b", t) \
+                and len(ages) == 1:
+            ages = []
+        got = complete(ages)
+        if got:
+            return got
+        if ages and not valid(ages):
+            return None
+
+    # Lista rotulada por pessoa, na ordem em que aparece.
+    label = (r"(eu|responsavel|titular|esposa|marido|conjuge|"
+             r"companheira|companheiro|filhos|filhas|filho|filha|"
+             r"mae|pai|avo|irmao|irma|dependentes?)")
+    ages = []
+    for m in re.finditer(
+            r"\b" + label + r"\b\s*(?:tem|com|de|:)?\s*"
+            r"(\d{1,3}(?:\s*(?:,|e)\s*\d{1,3})*)", t):
+        nums = [int(n) for n in re.findall(r"\d{1,3}", m.group(2))]
+        # Só filhos/dependentes (plural) podem trazer várias idades
+        # de uma vez; nos demais, a 1ª é a da pessoa rotulada.
+        if m.group(1) not in ("filhos", "filhas", "dependentes"):
+            nums = nums[:1]
+        ages.extend(nums)
+    if not ages:
+        # "tenho 43 anos" / "minha idade é 43": idade do responsável.
+        m = re.search(r"\b(?:tenho|minha idade(?:\s+e)?)\s*(\d{1,3})\b", t)
+        if m:
+            ages = [int(m.group(1))]
+    if ages:
+        return complete(ages)
+
+    if dedicated:
+        # Pergunta dedicada: todos os números são idades candidatas
+        # ("43, 40, 7, 5", "só eu, 43"). Qualquer um fora de
+        # 0-120 invalida a resposta inteira.
+        nums = [int(n) for n in re.findall(r"\d+", t)]
+        if nums and all(0 <= n <= 120 for n in nums):
+            return complete(nums)
+        return None
+
+    # Checklist sem rótulo: só aceita idade única quando é
+    # claramente individual ("só eu, Maria, 43, São Paulo, PF").
+    if expected() == 1:
+        nums = [int(n) for n in re.findall(r"\b\d{1,3}\b", t)
+                if 0 <= int(n) <= 120]
+        # Remove o "1" de "1 pessoa" se presente.
+        if re.search(r"\b1\s+pessoa\b", t) and 1 in nums:
+            nums.remove(1)
+        if len(nums) == 1:
+            return nums
+    return None
+
+
 def _urgency_or_sale_kind(t):
     """Classifica urgência real × hipotético × venda (Etapa 1.2).
     `t` normalizado. Retorna 'urgencia', 'hipotetico', 'venda',
@@ -1873,6 +2049,20 @@ def _is_deferral(t):
         r"\bagora nao consigo\b", r"\bnao tenho essa informacao\b",
     )
     return any(re.search(p, t) for p in patterns)
+
+def _is_doubt_during_quote(text):
+    """Pergunta/dúvida legítima no meio da coleta (não é dado nem
+    urgência — urgência real é roteada antes). Exige forma de
+    pergunta para não confundir resposta curta com dúvida."""
+    t = norm(text or "")
+    if not t:
+        return False
+    if re.search(r"\b(como|qual|quais|o que|por ?que|quando|onde|"
+                 r"me explica|explica|duvida|antes de|posso|consigo|"
+                 r"cobre|funciona)\b", t):
+        return True
+    return "?" in (text or "") and len(t.split()) >= 3
+
 
 def _faq_nautico(t, contexto_nautico=False):
     """Dúvida náutica/Essor validada pelo Michel (2026-12-11) -> texto
