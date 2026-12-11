@@ -836,10 +836,16 @@ class Engine:
         if "pagamento" in t or "parcelamento" in t:
             return self._handle_duvida_menu(session, None, "duvida_pagamento")
         if t:
+          # The client already wrote the doubt: treat it as the doubt.
+          # (Texto 4.7 + Michel) instead of asking them to write it.
+          # again — unless they only said they HAVE a doubt.
+          if t in ("tenho uma duvida", "uma duvida", "duvida",
+                            "pergunta", "ajuda", "preciso de ajuda"):
+                              session.update(state="duvida_free")
+                              return [text_msg(TEXTO_4_6)], session
             session.update(state="duvida_free")
-            return [text_msg(TEXTO_4_6)], session
+          return self._handle_duvida_free(session, text, interactive_id)
         return [list_msg(TEXTO_4, "Ver dúvidas", DUVIDA_LIST)], session
-
     def _handle_duvida_free(self, session, text, interactive_id):
         # The robot only answers the FAQ texts. A specific case goes to
         # Michel (Texto 4.7) — never invent an answer.
@@ -1034,7 +1040,7 @@ def _is_quote_intent(t):
     return any(k in t for k in (
         "cotar", "cotacao", "quero um seguro", "quero o seguro",
         "seguro do meu", "seguro da minha", "seguro para",
-        "quanto custa o seguro", "quanto fica o seguro",
+        "quanto custa", "quanto fica",
         "sea-doo", "seadoo", "jetski", "jet ski", "embarcacao",
         "seguro auto", "seguro residencial", "seguro de saude",
         "seguro de vida", "seguro empresarial"))
