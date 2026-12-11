@@ -46,6 +46,7 @@ from texts import (
     TEXTO_5_6_TEMPLATE, TEXTO_5_7,
     TEXTO_9_TEMPLATE, TEXTO_10, TEXTO_10F, TEXTO_10_1, TEXTO_11,
     TEXTO_13, TEXTO_13_1, TEXTO_14_TEMPLATE, TEXTO_HORARIO, TEXTO_CANCELAR,
+    TEXTO_AGRADECIMENTO,
 )
 
 BR_TZ = ZoneInfo("America/Sao_Paulo")
@@ -193,10 +194,25 @@ class Engine:
         if state == "awaiting_correction":
             return self._handle_correction(session, text, interactive_id)
         if state == "done":
-            # Conversation finished; a new message restarts from the menu.
-            session.update(state="idle", step=None)
-            return self._handle_first(session, text, interactive_id, sender_name)
+            return self._handle_done(session, text, interactive_id,
+                                     sender_name)
         return [main_list_msg(TEXTO_1)], session
+
+    def _handle_done(self, session, text, interactive_id, sender_name):
+        """After a finished attendance (Michel, 2026-12-11): a simple
+        acknowledgement/thanks ("Ok, fico no aguardo") gets a short
+        thank-you, not the restart question. A new doubt goes to the
+        dúvidas menu. Anything with a clear intent routes as a first
+        message."""
+        t = norm(text or "")
+        if _is_acknowledgement(t, text):
+            session.update(state="idle", step=None)
+            return [text_msg(TEXTO_AGRADECIMENTO)], session
+        if _is_doubt(t, text):
+            session.update(state="duvida_menu", step=None)
+            return [list_msg(TEXTO_4, "Ver dúvidas", DUVIDA_LIST)], session
+        session.update(state="idle", step=None)
+        return self._handle_first(session, text, interactive_id, sender_name)
 
     # -- forwarding / pausing -----------------------------------------
     def _to_pessoal(self, session):
@@ -253,6 +269,11 @@ class Engine:
             return [main_list_msg(TEXTO_0)], session
         if t in ("1", "cotacao", "quero cotar", "preco", "cotar"):
             return self._start_quote(session, text)
+        if _is_acknowledgement(t, text) and session.get("tags"):
+            # Thanks/acknowledgement from a client who already went
+            # through an attendance — thank back, don't restart.
+            session.update(state="idle")
+            return [text_msg(TEXTO_AGRADECIMENTO)], session
         if not text:
             session.update(state="idle")
             return [main_list_msg(TEXTO_0)], session
@@ -1181,6 +1202,38 @@ def _is_greeting_only(t):
         return True
     words = re.findall(r"[a-z]+", t or "")
     return "michel" in words and len(words) <= 6
+
+
+_ACK_PHRASES = ("fico no aguardo", "muito obrigado", "muito obrigada",
+                "ta bom", "tudo certo", "combinado")
+_ACK_WORDS = {"ok", "obrigado", "obrigada", "valeu", "perfeito",
+              "beleza", "blz", "aguardo", "certo", "show", "top",
+              "fechado", "otimo", "maravilha", "legal", "agradeco",
+              "entendi"}
+
+
+def _is_acknowledgement(t, raw):
+    """A simple confirmation/thanks after finishing — 'Ok, fico no
+    aguardo', 'Obrigado!', '👍'. Short, no question, no doubt words."""
+    raw = raw or ""
+    if "?" in raw or "duvida" in t:
+        return False
+    words = re.findall(r"[a-z]+", t or "")
+    if len(words) > 6:
+        return False
+    if any(p in t for p in _ACK_PHRASES):
+        return True
+    if any(w in _ACK_WORDS for w in words):
+        return True
+    return not words and any(e in raw for e in ("👍", "🙏", "👏"))
+
+
+def _is_doubt(t, raw):
+    """A doubt/question after finishing — goes to the dúvidas menu.
+    Quote intent is not a doubt; it routes as a new quote."""
+    if _is_quote_intent(t):
+        return False
+    return "duvida" in t or "?" in (raw or "")
 
 
 def _is_quote_intent(t):

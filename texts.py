@@ -283,6 +283,11 @@ TEXTO_CANCELAR = (
     "Tudo bem, cancelei a sua cotação. 👍\n\n"
     "Se quiser retomar depois, é só escrever aqui."
 )
+# Agradecimento quando o cliente só confirma/agradece depois de finalizar
+# (ex.: "Ok, fico no aguardo") — sem reabrir o menu (Michel, 2026-12-11).
+TEXTO_AGRADECIMENTO = (
+    "Por nada! 👍 Se precisar de qualquer outra coisa, é só escrever aqui."
+)
 TEXTO_11 = (
     "Só um aviso: você pode enviar os dados e tirar dúvidas por aqui a qualquer "
     "hora. Mas o orçamento só sobe no sistema em horário comercial, das 08h30 "
