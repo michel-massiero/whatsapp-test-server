@@ -500,6 +500,7 @@ MAIN_LIST = [
     ("main_cotacao", "Fazer cotação"),
     ("main_duvida", "Tirar uma dúvida"),
     ("main_ja_sou", "Já sou cliente"),
+    ("main_particular", "Particular"),
 ]
 RAMO_LIST = [
     ("ramo_nautico", "Náutico / Jetski"),

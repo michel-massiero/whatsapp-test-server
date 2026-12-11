@@ -9,11 +9,11 @@ Rules implemented from the v3 document:
 - First message: clear intent skips the menu; greeting-only shows Texto 0
   + main list; ambiguity shows Texto 0.2 + main list.
 - Quote in first message takes priority over "Pessoal".
-- Menu principal sem "Pessoal" (Michel, 2026-12-11): ninguém fica
-  fora do robô para sempre por clicar numa opção. "Pessoal" digitado
-  (ou botão antigo main_pessoal) -> Texto 5.7 e pausa temporária
-  "michel", com reativação após 7 dias. Só a lista de exceções é
-  permanente sem resposta.
+- Menu principal com "Particular" como 4ª opção (Michel, 2026-12-11):
+  ninguém fica fora do robô para sempre por clicar numa opção.
+  "Particular"/"pessoal" digitado (ou botão antigo main_pessoal) ->
+  Texto 5.7 e pausa temporária "michel", reativação após 7 dias.
+  Só a lista de exceções é permanente sem resposta.
 - "quero falar com o Michel" anywhere -> Texto 5.4, paused, 7-day
   reactivation or when Michel ends the attendance.
 - LGPD Texto 0.1 before the FIRST question that asks for personal data
@@ -207,9 +207,20 @@ class Engine:
 
         # Global shortcuts, valid in any state (doc §3 / §4).
         t = norm(text or "")
-        if (interactive_id == "main_pessoal" or t in (
-                "pessoal", "e pessoal", "eh pessoal", "assunto pessoal")
-                or t.startswith("e pessoal ")):
+        # Botão Particular vale em qualquer etapa; a palavra digitada
+        # só fora da coleta — "Particular" também é resposta válida de
+        # uso do carro no questionário auto e nunca pode ser sequestrada.
+        _typed_particular = (
+            not interactive_id
+            and session.get("state") not in ("collecting", "awaiting_lgpd",
+                                             "confirming", "correcting")
+            and (t in ("particular", "assunto particular",
+                       "pessoal", "e pessoal", "eh pessoal",
+                       "assunto pessoal")
+                 or t.startswith("e pessoal ")
+                 or t.startswith("e particular ")))
+        if interactive_id in ("main_particular", "main_pessoal") \
+                or _typed_particular:
             return self._to_pessoal(session)
         if ("falar com o michel" in t or "quero falar com o michel" in t
                 or interactive_id == "ja_michel"):
@@ -272,7 +283,7 @@ class Engine:
         state = session.get("state", "new")
         step = session.get("step")
         branch = session.get("branch")
-        if iid in ("main_pessoal", "ja_michel", "voltar_menu"):
+        if iid in ("main_particular", "main_pessoal", "ja_michel", "voltar_menu"):
             return True  # atalhos globais aprovados
         if state in ("new", "idle", "done"):
             return iid.startswith("main_")
@@ -485,8 +496,8 @@ class Engine:
 
     # -- forwarding / pausing -----------------------------------------
     def _to_pessoal(self, session):
-        # Sem opção "Pessoal" no menu (Michel, 2026-12-11): quem digita
-        # "pessoal"/"é pessoal" (ou clica num botão antigo) é atendido
+        # "Particular" no menu (Michel, 2026-12-11): quem clica ou
+        # digita "particular"/"pessoal"/"é pessoal" é atendido
         # pelo Michel agora, mas a pausa é temporária ("michel", volta
         # após 7 dias) — nunca permanente. Permanente só a lista de
         # exceções. Texto 5.7 continua sendo a única mensagem aqui.
@@ -544,7 +555,7 @@ class Engine:
                                          "minha apolice"):
             session.update(state="ja_sou_menu")
             return [list_msg(TEXTO_5, "Escolher", JA_SOU_LIST)], session
-        if iid == "main_pessoal":
+        if iid in ("main_particular", "main_pessoal") or t == "4":
             return self._to_pessoal(session)
         if _is_hours_question(t):
             # Pergunta sobre horário de funcionamento: resposta pronta
