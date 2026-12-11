@@ -42,7 +42,7 @@ from texts import (
     TEXTO_3A_6, TEXTO_3A_7, TEXTO_3A_ESTADO_CIVIL, TEXTO_3A_ZERO_KM,
     TEXTO_3A_UF_NF, TEXTO_3A_COND_18_25,
     TEXTO_3R, TEXTO_3S, TEXTO_3V, TEXTO_3E, TEXTO_3O,
-    TEXTO_4, TEXTO_4_1, TEXTO_4_2, TEXTO_4_3, TEXTO_4_6, TEXTO_4_7, TEXTO_4_8,
+    TEXTO_4, TEXTO_4_1, TEXTO_4_3, TEXTO_4_6, TEXTO_4_7, TEXTO_4_8,
     TEXTO_FAQ_NAUTICO_APRESENTACAO, TEXTO_FAQ_NAUTICO_TRANSPORTE,
     TEXTO_FAQ_NAUTICO_FURTO_SIMPLES, TEXTO_FAQ_NAUTICO_ASSISTENCIA,
     TEXTO_FAQ_NAUTICO_PERNOITE, TEXTO_FAQ_NAUTICO_COMPETICAO,
@@ -272,7 +272,9 @@ class Engine:
             if ind:
                 session["indicacao"] = ind
 
-        if iid == "main_cotacao" or _is_quote_intent(t):
+        if iid == "main_cotacao":
+            return self._start_quote(session, None)
+        if _is_quote_intent(t):
             return self._start_quote(session, text)
         if iid == "main_duvida" or t in ("2", "duvida", "pergunta"):
             session.update(state="duvida_menu")
@@ -313,7 +315,14 @@ class Engine:
             "ramo_vida": "vida", "ramo_empresarial": "empresarial",
             "ramo_outro": "outro",
         }
-        branch = mapping.get(interactive_id) or _detect_branch(norm(text or ""))
+        t = norm(text or "")
+        if not interactive_id and "duvida" in t:
+            # "Tenho outra dúvida" na lista de ramos: é dúvida, não é
+            # seguro de VIDA (substring "vida" em "duvida" — bug
+            # reproduzido pelo Michel em 2026-12-11).
+            session.update(state="duvida_menu", step=None)
+            return [list_msg(TEXTO_4, "Ver dúvidas", DUVIDA_LIST)], session
+        branch = mapping.get(interactive_id) or _detect_branch(t)
         if branch == "nautico":
             return self._start_nautico(session, text)
         if branch == "auto":
@@ -974,18 +983,21 @@ class Engine:
 
     # -- dúvidas --------------------------------------------------------
     def _faq_answer(self, session, answer):
+        # Navegação pós-FAQ (Michel, 2026-12-11): depois da resposta o
+        # cliente precisa conseguir voltar — outra dúvida, cotação ou
+        # menu principal. MENU/VOLTAR digitado também funciona (atalho
+        # global no handle()).
         session.update(state="duvida_resolveu")
         return [text_msg(answer),
                 buttons_msg(TEXTO_4_8, [
-                    ("resolveu_sim", "Sim, obrigado"),
-                    ("falar_michel", "Falar com o Michel"),
-                    ("quero_cotacao", "Quero uma cotação")])], session
+                    ("outra_duvida", "Tenho outra dúvida"),
+                    ("quero_cotacao", "Fazer cotação"),
+                    ("voltar_menu", "Menu principal")])], session
 
     def _handle_duvida_menu(self, session, text, interactive_id):
         mapping = {
             "duvida_como_funciona": TEXTO_4_1,
             "duvida_nautico": TEXTO_FAQ_NAUTICO_APRESENTACAO,
-            "duvida_documentos": TEXTO_4_2,
             "duvida_pagamento": TEXTO_4_3,
         }
         if interactive_id in mapping:
@@ -997,7 +1009,10 @@ class Engine:
         if "como funciona" in t:
             return self._handle_duvida_menu(session, None, "duvida_como_funciona")
         if "documento" in t:
-            return self._handle_duvida_menu(session, None, "duvida_documentos")
+            # Sem item genérico de documentos (Michel, 2026-12-11):
+            # cada ramo pede uma coisa — encaminha ao Michel.
+            session.update(state="duvida_free")
+            return self._handle_duvida_free(session, text, interactive_id)
         if "pagamento" in t or "parcelamento" in t:
             return self._handle_duvida_menu(session, None, "duvida_pagamento")
         if t:
@@ -1048,11 +1063,23 @@ class Engine:
         if interactive_id == "falar_michel":
             return self._to_michel(session)
         if interactive_id == "quero_cotacao":
+            # Botão sem ramo: NUNCA inferir ramo do título do botão nem
+            # do texto anterior — mostra a lista de ramos (Texto 2).
+            return self._start_quote(session, None)
+        t = norm(text or "")
+        if interactive_id == "outra_duvida" or "duvida" in t:
+            session.update(state="duvida_menu", step=None)
+            return [list_msg(TEXTO_4, "Ver dúvidas", DUVIDA_LIST)], session
+        if _is_quote_intent(t) or t in ("cotacao", "fazer cotacao",
+                                        "quero cotacao"):
             return self._start_quote(session, text)
+        if t in ("sim", "sim, obrigado", "obrigado", "obrigada"):
+            session.update(state="done")
+            return [text_msg(TEXTO_10_1)], session
         return [buttons_msg(TEXTO_4_8, [
-            ("resolveu_sim", "Sim, obrigado"),
-            ("falar_michel", "Falar com o Michel"),
-            ("quero_cotacao", "Quero uma cotação")])], session
+            ("outra_duvida", "Tenho outra dúvida"),
+            ("quero_cotacao", "Fazer cotação"),
+            ("voltar_menu", "Menu principal")])], session
 
     # -- Já sou cliente --------------------------------------------------
     def _handle_ja_sou_menu(self, session, text, interactive_id):
@@ -1394,18 +1421,24 @@ def _is_quote_intent(t):
 
 
 def _detect_branch(t):
-    if any(k in t for k in ("sea-doo", "seadoo", "jetski", "jet ski",
-                            "nautico", "embarcacao", "lancha")):
+    # Palavra inteira, nunca substring: "duvida" contém "vida" e
+    # "casado" contém "casa" — substring assumia ramo sem o cliente
+    # escolher (bug 2026-12-11: "Tenho outra dúvida" caiu em vida).
+    def has(*words):
+        return any(re.search(r"\b" + re.escape(w) + r"\b", t or "")
+                   for w in words)
+    if has("sea-doo", "seadoo", "jetski", "jet ski", "nautico",
+           "embarcacao", "lancha"):
         return "nautico"
-    if "auto" in t or "carro" in t:
+    if has("auto", "carro"):
         return "auto"
-    if "residencial" in t or "imovel" in t or "casa" in t or "apartamento" in t:
+    if has("residencial", "imovel", "casa", "apartamento"):
         return "residencial"
-    if "saude" in t or "plano de saude" in t:
+    if has("saude", "plano de saude"):
         return "saude"
-    if "vida" in t:
+    if has("vida"):
         return "vida"
-    if "empresarial" in t or "empresa" in t:
+    if has("empresarial", "empresa"):
         return "empresarial"
     # No recognised branch: return None so the caller shows the branch
     # list (Texto 2). Never guess "outro" here — a bare "fazer cotação"

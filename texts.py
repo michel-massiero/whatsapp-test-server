@@ -510,10 +510,11 @@ JA_SOU_LIST = [
     ("ja_michel", "Falar com o Michel"),
     ("ja_outro", "Outro assunto"),
 ]
+# "Documentos necessários" removido (Michel, 2026-12-11): cada ramo
+# pede uma coisa; resposta genérica não faz sentido no menu.
 DUVIDA_LIST = [
     ("duvida_como_funciona", "Como funciona a cotação"),
     ("duvida_nautico", "Jetski: o que cobre"),
-    ("duvida_documentos", "Documentos necessários"),
     ("duvida_pagamento", "Pagamento e parcelamento"),
     ("duvida_outra", "Outra dúvida"),
 ]
