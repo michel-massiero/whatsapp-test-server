@@ -130,7 +130,7 @@ def new_session(sender):
         "lgpd_done": False,
         "lgpd_pending": None,    # state to resume after LGPD "Sim"
         "errors": 0,             # consecutive un-understood replies
-        "paused": None,          # None | "michel" | "pessoal"
+        "paused": None,          # None | "michel" | "pessoal" | "excecao"
         "paused_at": None,
         "last_message_at": None,
         "first_name": None,
@@ -147,11 +147,16 @@ class Engine:
     def handle(self, session, text=None, interactive_id=None, sender_name=None):
         """Returns (outbound_payloads, updated_session)."""
         out = []
+        prev_last = session.get("last_message_at")
         session["last_message_at"] = (self.now or datetime.now(BR_TZ)).isoformat()
 
         # Paused conversations: bot stays silent (Michel is talking).
-        # Only a fresh "quero falar com o Michel" / Pessoal re-affirms pause.
-        if session.get("paused"):
+        # "michel" pause reactivates after 7 days without any message in
+        # the conversation; "pessoal"/"excecao" never reactivate.
+        if session.get("paused") == "michel" and self._pause_expired(prev_last):
+            session.update(paused=None, paused_at=None, state="idle",
+                           step=None, branch=None)
+        elif session.get("paused"):
             return self._handle_paused(session, text, interactive_id)
 
         # Global shortcuts, valid in any state (doc §3 / §4).
@@ -229,6 +234,18 @@ class Engine:
         session["tags"] = sorted(set(session.get("tags", []))
                                  | {"encaminhado-michel"})
         return [text_msg(TEXTO_5_4)], session
+
+    def _pause_expired(self, prev_last_iso):
+        if not prev_last_iso:
+            return False
+        try:
+            prev = datetime.fromisoformat(prev_last_iso)
+        except ValueError:
+            return False
+        now = self.now or datetime.now(BR_TZ)
+        if prev.tzinfo is None:
+            prev = prev.replace(tzinfo=BR_TZ)
+        return (now - prev).days >= 7
 
     def _handle_paused(self, session, text, interactive_id):
         # Bot stays silent while Michel attends. Exception: a new

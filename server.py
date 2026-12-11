@@ -20,6 +20,9 @@ Config is via environment variables ONLY — never hardcode a token:
                           (absent = dry-run: replies are logged, not sent)
   WHATSAPP_PHONE_NUMBER_ID  1469863952882701 (test number, safe default)
   WHATSAPP_APP_SECRET     app secret, enables X-Hub-Signature-256 check
+  WHATSAPP_EXCEPTION_NUMBERS  comma-separated numbers the bot must NEVER
+                          answer (colaboradores, família...), any format,
+                          e.g. "+55 11 98888-0077,5511999990080"
   PORT                    default 3000
   HOST                    default 127.0.0.1
 """
@@ -49,6 +52,33 @@ PHONE_NUMBER_ID = os.environ.get("WHATSAPP_PHONE_NUMBER_ID",
                                  "1469863952882701")
 APP_SECRET = os.environ.get("WHATSAPP_APP_SECRET", "")
 GRAPH_VERSION = "v21.0"
+
+
+def normalize_number(raw):
+    return "".join(c for c in str(raw or "") if c.isdigit())
+
+
+def number_variants(digits):
+    """Brazilian numbers with/without the 9th digit are the same person."""
+    out = {digits}
+    if len(digits) == 13 and digits.startswith("55") and digits[4] == "9":
+        out.add(digits[:4] + digits[5:])
+    elif len(digits) == 12 and digits.startswith("55"):
+        out.add(digits[:4] + "9" + digits[4:])
+    return out
+
+
+EXCEPTION_NUMBERS = set()
+EXCEPTION_CONFIGURED = 0
+for _n in os.environ.get("WHATSAPP_EXCEPTION_NUMBERS", "").split(","):
+    _d = normalize_number(_n)
+    if _d:
+        EXCEPTION_CONFIGURED += 1
+        EXCEPTION_NUMBERS |= number_variants(_d)
+
+
+def is_exception(sender):
+    return bool(number_variants(normalize_number(sender)) & EXCEPTION_NUMBERS)
 
 engine = Engine()
 
@@ -161,6 +191,31 @@ def process_inbound(payload):
     for entry in payload.get("entry", []):
         for change in entry.get("changes", []):
             value = change.get("value", {})
+            # Coexistence: Michel replied from the WhatsApp Business app.
+            # Meta mirrors it as smb_message_echoes; pause the bot in that
+            # conversation so it never talks over him.
+            if change.get("field") == "smb_message_echoes":
+                for echo in value.get("message_echoes", []):
+                    eid = echo.get("id")
+                    if eid and eid in processed:
+                        continue
+                    if eid:
+                        processed.append(eid)
+                    recipient = echo.get("to")
+                    if not recipient:
+                        continue
+                    log_event("michel_echo", recipient,
+                              {"id": eid, "type": echo.get("type")})
+                    session = sessions.get(recipient) or new_session(recipient)
+                    if session.get("paused") not in ("pessoal", "excecao"):
+                        now = datetime.now(timezone.utc).isoformat()
+                        session.update(state="paused", paused="michel",
+                                       paused_at=now, last_message_at=now)
+                        session["tags"] = sorted(
+                            set(session.get("tags", []))
+                            | {"encaminhado-michel", "michel-respondeu"})
+                    sessions[recipient] = session
+                continue
             for msg in value.get("messages", []):
                 mid = msg.get("id")
                 if mid and mid in processed:
@@ -172,6 +227,15 @@ def process_inbound(payload):
                     continue
                 log_event("inbound", sender, msg)
                 session = sessions.get(sender) or new_session(sender)
+                if is_exception(sender):
+                    # Exception list: bot never answers, permanently.
+                    now = datetime.now(timezone.utc).isoformat()
+                    session.update(state="paused", paused="excecao",
+                                   paused_at=now, last_message_at=now)
+                    session["tags"] = sorted(
+                        set(session.get("tags", [])) | {"excecao"})
+                    sessions[sender] = session
+                    continue
                 text, interactive_id = None, None
                 if msg.get("type") == "text":
                     text = msg.get("text", {}).get("body")
@@ -222,6 +286,7 @@ class Handler(BaseHTTPRequestHandler):
                 "phone_number_id": PHONE_NUMBER_ID,
                 "verify_token_set": bool(VERIFY_TOKEN),
                 "app_secret_set": bool(APP_SECRET),
+                "exception_numbers_count": EXCEPTION_CONFIGURED,
                 "business_hours_brasilia": in_business_hours(),
             })
         if parsed.path == "/webhook":
